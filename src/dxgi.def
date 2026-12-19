@@ -1,0 +1,11 @@
+LIBRARY dxgi
+EXPORTS
+    CreateDXGIFactory       = Proxy_CreateDXGIFactory       @1
+    CreateDXGIFactory1      = Proxy_CreateDXGIFactory1      @2
+    CreateDXGIFactory2      = Proxy_CreateDXGIFactory2      @3
+    DXGIDeclareAdapterRemovalSupport = Proxy_DXGIDeclareAdapterRemovalSupport @4
+    DXGIGetDebugInterface1  = Proxy_DXGIGetDebugInterface1  @5
+    DXGID3D10CreateDevice   = Proxy_DXGID3D10CreateDevice   @6
+    DXGID3D10CreateLayeredDevice = Proxy_DXGID3D10CreateLayeredDevice @7
+    DXGID3D10GetLayeredDeviceSize = Proxy_DXGID3D10GetLayeredDeviceSize @8
+    DXGID3D10RegisterLayers = Proxy_DXGID3D10RegisterLayers @9

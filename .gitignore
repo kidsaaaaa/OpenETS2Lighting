@@ -1,0 +1,39 @@
+# ---------- build artifacts ----------
+/build/
+/build/open_lighting/
+*.obj
+*.o
+*.exe
+*.dll
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.zip
+*.7z
+
+# ---------- generated embedded headers (run scripts/gen_embedded_shaders.py) ----------
+# NOTE: embedded_dxr_dxil.h / embedded_dxr_inst_dxil.h ARE committed on purpose,
+# so the project still links when Microsoft DXC is not installed.
+/src/embedded_shaders.h
+/src/embedded_overrides.h
+/src/embedded_tony_lut.h
+
+# ---------- heavy local-only trees ----------
+/backups/
+/release/
+/tools/dxc/
+
+# ---------- runtime output ----------
+open_lighting.log
+open_lighting/dump/
+*.log
+verify_before.bmp
+verify_after.bmp
+
+# ---------- OS / IDE ----------
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
