@@ -2482,8 +2482,14 @@ float4 PS_CompositeStage3HDR(VSOut i) : SV_Target {
                                 * ((backSunFol * 0.40 * bentAO + crownMidBand * 0.15) * lerp(0.35, 1.0, saturate(trueSunlitMask + 0.25)))
                                 * (hasSun ? 1.0 : 0.18);
 
-            // Delicate waxy leaf cuticle sky sheen (subtle cool sky grazing luster; gently dewier in rain!)
-            float  waxRoughMask = pow(f1, 3.6) * crownTop * bentAO * lerp(0.065, 0.145, saturate(rainLevel));
+            // V21.1 FIX: the waxy sky sheen is added as unshadowed sky radiance, so it MUST scale with the
+            // leaf's own reflectance. Previously a grazing-angle wet leaf received up to ~0.10 of raw sky
+            // (about 5x its own lit luminance) -> dark rain-soaked canopies turned flat grey-white.
+            // Rain now *lowers* the sheen instead of raising it: wet foliage reads darker, and the real
+            // water film is already covered by the specular/water-film path, not by added sky radiance.
+            float  folAlbLum   = saturate(Luma(albedo));
+            float  waxRoughMask = pow(f1, 3.6) * crownTop * bentAO * lerp(0.065, 0.030, saturate(rainLevel))
+                                * saturate(folAlbLum * 7.0);
             float3 leafWaxCol   = ClampRadianceSoft(liveSkyDome * float3(0.92, 0.98, 1.04), 1.45) * waxRoughMask;
 
             // Backlit 1px silhouette sky-edge diffraction light-wrap (reuses hoisted skyAdj4, distance-faded to prevent far forest shimmer!)
@@ -2491,7 +2497,10 @@ float4 PS_CompositeStage3HDR(VSOut i) : SV_Target {
             if (mat.wFoliage > 0.30 && dist > 3.5 && dist < 130.0 && skyAdj4 > 0.01) {
                 float  edgeW    = saturate(skyAdj4 * 2.0) * (1.0 - smoothstep(42.0, 130.0, dist));
                 float3 skyTintE = lerp(liveSkyDome * float3(0.95, 1.02, 0.90), float3(1.12, 1.20, 0.72), saturate(backSunFol * 1.4));
-                edgeWrapCol     = ClampRadianceSoft(skyTintE * max(albedo, float3(0.04, 0.06, 0.03)) * 1.25, 0.38) * (edgeW * 0.19);
+                // V21.1: also scale the silhouette light-wrap by leaf reflectance and tone it down,
+                // otherwise bright overcast sky paints hollow white rims around every dark canopy.
+                edgeWrapCol     = ClampRadianceSoft(skyTintE * max(albedo, float3(0.04, 0.06, 0.03)) * 1.25, 0.38)
+                                * (edgeW * 0.13) * saturate(folAlbLum * 9.0);
             }
 
             resultNorm += (leafBounce + leafWaxCol + edgeWrapCol) * folW;

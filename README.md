@@ -148,6 +148,7 @@ overrides_ets2_162/   43 个引擎着色器替换源码
 test/                 实机自动化验证
 third_party/          Dear ImGui · MinHook · Tony McMapface LUT
 docs/DEVELOPMENT.md   架构 · 寄存器合约 · 开发红线
+bugs/                 已知问题、根因分析与修复记录
 ```
 
 ---
