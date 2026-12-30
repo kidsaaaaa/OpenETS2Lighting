@@ -24,24 +24,35 @@ class DxrEngine;
 //      Pass 8: Full-Res Exposure-Invariant Linear HDR Composite -> ETS2 def.tonemap!
 class Stage3GI {
 public:
+    enum class ComposeMode : int {
+        PlanarRain    = 0, // 24f840f1: cb0[10].z=rain, cb0[4..6]=ViewToWorld, t1=envCube
+        Sunny         = 1, // 6c5eb047: dry/sunny or 1st-person dry cabin; frustum comes from 99d7c8e7 (cbLayout=1)
+        NonPlanarRain = 2  // 747b5579: cb0[8].z=rain, cb0[4..6]=ViewToWorld, t1=envCube (low reflection setting!)
+    };
+
     bool Init(ID3D11Device* device, const std::wstring& dllDir);
     void Shutdown();
     bool ReloadShaders();
     void ResetHistory();
 
-    // Called during 24f840f1 (rainy) OR 6c5eb047 (sunny) main deferred compose draw
-    void CaptureGBufferAtMainCompose(ID3D11DeviceContext* ctx, bool isSunnyDryVariant);
+    // Called during 24f840f1 (planar rain), 747b5579 (non-planar rain), OR 6c5eb047 (sunny/cabin) deferred compose draw
+    void CaptureGBufferAtMainCompose(ID3D11DeviceContext* ctx, ComposeMode mode);
+    void CaptureGBufferAtMainCompose(ID3D11DeviceContext* ctx, bool isSunnyDryVariant) {
+        CaptureGBufferAtMainCompose(ctx, isSunnyDryVariant ? ComposeMode::Sunny : ComposeMode::PlanarRain);
+    }
 
     // Called during 99d7c8e7 (fullscreen distance fog) draw: captures t12 normDepth + exact frustum cb0 on sunny days!
     void CaptureFrustumAtMainFog(ID3D11DeviceContext* ctx);
 
-    // Called during 1d656a5d / a761133a (foliage translucency compose): captures exact 3D camWorldPos & worldSunDir into dedicated b3/b12 CB!
+    // Called during 1d656a5d / a761133a (foliage/retroreflective compose): captures exact 3D camWorldPos into dedicated b3/b12 CB!
     void CaptureWorldCameraAtFoliage(ID3D11DeviceContext* ctx);
+    // V21.2: Captures current-frame full-res road/terrain VS CB0 (WorldToView 3x3 R) once per frame for sunny 6-DOF SVGF!
+    void CaptureRoadViewMatrixOnce(ID3D11DeviceContext* ctx, uint32_t elemCount);
     bool HasCapturedWorldCamThisFrame() const { return m_worldCapturedThisFrame; }
     bool HasCapturedCamPosCB() const { return m_hasCapturedCamPosCB && m_capturedCamPosCB != nullptr; }
     bool HasCapturedCamPosThisFrame() const { return m_camPosCapturedThisFrame; }
+    bool HasCapturedRoadViewThisFrame() const { return m_roadViewCapturedThisFrame; }
     bool HasCapturedRainComposeCB() const { return m_hasRainComposeCB && m_capturedComposeCB != nullptr; }
-    void BindComposeCBToSlot(ID3D11DeviceContext* ctx, UINT slot) const;
     void BindWorldCamCBToSlot(ID3D11DeviceContext* ctx, UINT slot) const;
 
     // Called right before 79a2a2f2 (def.tonemap) draw: returns enhanced HDR SRV to bind to t0 (or nullptr on skip)
@@ -57,8 +68,27 @@ public:
     bool IsReady() const { return m_initialized && m_shadersOK; }
     bool RanThisFrame() const { return m_ranThisFrame; }
     bool RanPreAAThisFrame() const { return m_ranPreAAThisFrame; }
+    bool RanPreAAPrevFrame() const { return m_ranPreAAPrevFrame; }
     void MarkRanPreAAThisFrame() { m_ranPreAAThisFrame = true; }
+    void SetExternalJitterActive(bool active) { m_externalJitterActive = active; }
+    bool IsExternalJitterActive() const { return m_externalJitterActive; }
+    void SetSubpixelJitter(float curX, float curY, float prevX, float prevY) {
+        m_curJitX = curX; m_curJitY = curY; m_prevJitX = prevX; m_prevJitY = prevY;
+    }
     bool HasCapturedGBuffer() const { return m_hasCapturedGBuffer; }
+    ID3D11ShaderResourceView* GetCapturedNormDepthSRV() const { return m_capNormDepth; }
+    ID3D11ShaderResourceView* GetCapturedPackedMetaSRV() const { return m_capPackedMeta; }
+    ID3D11ShaderResourceView* GetCurrentMetaSRV() const {
+        if (!m_hasHistory) return nullptr;
+        return m_histMeta[m_histIndex ^ 1u].srv;
+    }
+    ID3D11ShaderResourceView* GetPrevMetaSRV() const {
+        if (!m_hasHistory || !m_hasPrevMetaFrame) return nullptr;
+        return m_histMeta[m_histIndex].srv;
+    }
+    bool HasValidPrevMeta() const {
+        return m_hasHistory && m_hasPrevMetaFrame && m_ranThisFrame;
+    }
     uint32_t GetCapturedWidth() const { return m_capW; }
     uint32_t GetCapturedHeight() const { return m_capH; }
     uint32_t GetFullWidth() const { return m_fullW; }
@@ -121,11 +151,17 @@ private:
     bool EnsureCapturedCB(UINT byteWidth);
     bool EnsureCapturedWorldCB(UINT byteWidth);
     bool EnsureCapturedCamPosCB(UINT byteWidth);
-    bool EnsureTargets(uint32_t fullW, uint32_t fullH);
+    bool EnsureCapturedRoadViewCB(UINT byteWidth);
+    bool EnsureMetaTargets();
+    bool EnsureTargets(uint32_t fullW, uint32_t fullH, int perfTier);
     void ReleaseTargets();
 
     ID3D11Device* m_device = nullptr;
+    mutable ID3D11DeviceContext1* m_cachedCtx1 = nullptr;
+    mutable ID3D11DeviceContext*  m_cachedCtxOwner = nullptr;
+    ID3D11DeviceContext1* GetCachedContext1(ID3D11DeviceContext* ctx) const;
     std::wstring m_shaderDir;
+    std::wstring m_cacheDir;
     bool m_initialized = false;
     bool m_shadersOK = false;
 
@@ -147,7 +183,6 @@ private:
     ID3D11PixelShader*  m_psSunShafts = nullptr;
     ID3D11PixelShader*  m_psBlurShaftsH = nullptr;
     ID3D11PixelShader*  m_psBlurShaftsV = nullptr;
-    ID3D11PixelShader*  m_psVolumetricClouds = nullptr;
     ID3D11PixelShader*  m_psCompositeHDR = nullptr;
 
     // V19 Pure DX11 Compute Shaders (UE5 Hillaire 4-LUT + Intel XeGTAO Bent Normals & Therrien 2023 VBGI)
@@ -199,6 +234,14 @@ private:
     bool                     m_hasCapturedCamPosCB = false;
     bool                     m_camPosCapturedThisFrame = false;
     bool                     m_loggedCamPosCBInfo = false;
+    // V21.2 Sunny-Day Full-Res Road VS CB0 Capture (exact current-frame WorldToView 3x3 for 6-DOF SVGF!)
+    ID3D11Buffer*            m_capturedRoadViewCB = nullptr;
+    UINT                     m_roadViewCBSize = 0;
+    UINT                     m_roadViewCBFirstConst = 0;
+    UINT                     m_roadViewCBNumConsts = 4096;
+    bool                     m_hasCapturedRoadViewCB = false;
+    bool                     m_roadViewCapturedThisFrame = false;
+    bool                     m_loggedRoadViewCBInfo = false;
     uint64_t                 m_initTickMs = 0;
     ID3D11Texture2D*         m_dummyTex = nullptr;
     ID3D11ShaderResourceView* m_dummySRV = nullptr;
@@ -217,14 +260,20 @@ private:
     bool m_hasCapturedGBuffer = false;
     bool m_hasCapturedCB = false;
     bool m_hasRainComposeCB = false;
-    bool m_cbIsFogLayout = false;
+    int  m_cbLayout = 0; // 0=24f840f1 planar rain, 1=99d7c8e7 fog/sunny, 2=747b5579 non-planar rain
     bool m_ranThisFrame = false;
     bool m_ranPreAAThisFrame = false;
+    bool m_ranPreAAPrevFrame = false;
+    bool m_externalJitterActive = false;
+    float m_curJitX = 0.0f, m_curJitY = 0.0f;
+    float m_prevJitX = 0.0f, m_prevJitY = 0.0f;
 
     // Double-buffered SVGF temporal history state
     uint32_t m_histIndex = 0;
     bool     m_hasHistory = false;
+    bool     m_hasPrevMetaFrame = false;
     uint32_t m_lastExecFrame = 0;
+    int      m_activePerfTier = -1;
 
     // Render targets
     uint32_t m_fullW = 0, m_fullH = 0;
@@ -242,6 +291,7 @@ private:
     bool     m_loggedRainDiag = false;
     bool     m_liveHasSun = false;
     bool     m_liveFrustumOK = false;
+    float    m_liveAvgLum = 0.28f;
     float    m_liveSunElevDeg = 0.0f;
     float    m_liveSunForward = 0.0f;
     float    m_liveRainLevel = 0.0f;
@@ -250,17 +300,15 @@ private:
 
     RT m_halfHDR[3];       // [0]=1/2, [1]=1/4, [2]=1/8 prefiltered normalized Linear HDR radiance pyramid
     RT m_histDepthNorm[2]; // Ping-pong 1/2 R32G32B32A32_FLOAT exact linear depth & view normals
-    RT m_halfAlbedoAO;     // 1/2 R16G16B16A16_FLOAT albedo + bakedAO (for energy-conserving multi-bounce SSPT)
-    RT m_halfSpecGloss;    // 1/2 R16G16B16A16_FLOAT specColor + shininess
-    RT m_hiZDepth[3];      // 3-level R32_FLOAT conservative min-distance Hi-Z depth pyramid (1/4, 1/8, 1/16)
+    RT m_halfAlbedoAO;     // 1/2 R8G8B8A8_UNORM albedo + bakedAO (half bandwidth!)
+    RT m_hiZDepth[2];      // 2-level R32_FLOAT conservative min-distance Hi-Z depth pyramid (1/4, 1/8)
 
-    RT m_contactShadow;    // 1/2 R16_FLOAT raw 16-step multi-scale soft-penumbra sun shadow
-    RT m_ssgiRaw;          // 1/2 raw 6-ray Hi-Z multi-bounce ReSTIR SSPT GI + skyVis
+    RT m_contactShadow;    // 1/2 R16_FLOAT raw dual-scale soft-penumbra sun shadow
+    RT m_ssgiRaw;          // 1/2 raw VBGI / ReSTIR SSPT GI + skyVis
     RT m_histGI[2];        // Ping-pong 1/2 SVGF temporally accumulated GI + skyVis
     RT m_histMoments[2];   // Ping-pong 1/2 SVGF moments (m1, m2, histLen/32, softShadow)
-    RT m_ssgiTemp;         // 1/2 A-Trous level-1 ping
-    RT m_ssgiPong;         // 1/2 A-Trous level-2 pong
-    RT m_ssgiDenoised;     // 1/2 A-Trous level-3 final converged GI (also feeds next frame multi-bounce!)
+    RT m_ssgiTemp;         // 1/2 A-Trous level-1 ping (Tier 0 only!)
+    RT m_ssgiDenoised;     // 1/2 final converged GI (also feeds next frame multi-bounce!)
 
     RT m_ssrRaw;           // 1/2 raw 2-ray GGX stochastic path-traced reflection
     RT m_histRefl[2];      // Ping-pong 1/2 SVGF temporally accumulated reflections
@@ -270,7 +318,6 @@ private:
     RT m_godRaysRaw;       // 1/4 volumetric crepuscular sun shafts
     RT m_godRaysTemp;      // 1/4 H-blurred sun shafts
     RT m_godRays;          // 1/4 final silky volumetric sun shafts
-    RT m_volClouds;        // 1/2 R16G16B16A16_FLOAT 3D ray-marched volumetric cumulus clouds (rgb=rad, a=trans)
     RT m_hdrEnhanced;      // Full-res R16G16B16A16_FLOAT enhanced Linear HDR output for ETS2 def.tonemap!
 
     // V19 UE5 Hillaire 4-LUT Physical Atmosphere + Intel XeGTAO Directional Bent Normals

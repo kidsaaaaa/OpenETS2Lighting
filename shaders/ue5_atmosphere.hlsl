@@ -252,7 +252,14 @@ void CS_UE5_SkyViewLUT(uint3 dtid : SV_DispatchThreadID) {
     float cosLat = cos(lat);
     float3 rayDir = float3(cosLat * cos(azim), sin(lat), cosLat * sin(azim));
 
-    // Read live sunElev & rainLevel directly from PASS 0 GPU metadata (zero CPU readback lag!)
+    // Read live avgLum, sunElev & rainLevel directly from PASS 0 GPU metadata (zero CPU readback lag!)
+    float4 m0           = g_sceneMeta.Load(int3(0, 0, 0));
+    float  actualAvgLum = clamp(m0.r, 1e-4, 1e5);
+    float  daylightMask = smoothstep(0.03, 0.35, actualAvgLum);
+    if (daylightMask <= 0.01) {
+        g_out2D[dtid.xy] = float4(0.008, 0.012, 0.022, 1.0);
+        return;
+    }
     float4 m1      = g_sceneMeta.Load(int3(1, 0, 0));
     float4 m3      = g_sceneMeta.Load(int3(3, 0, 0));
     float4 m7      = g_sceneMeta.Load(int3(7, 0, 0));
@@ -311,7 +318,8 @@ void CS_UE5_SkyViewLUT(uint3 dtid : SV_DispatchThreadID) {
     // Rainy overcast clouds diffuse direct sunlight into bright neutral silver-grey dome radiance
     float3 overcastCol = float3(0.42, 0.45, 0.49) * lerp(0.55, 1.15, saturate(sin(lat) * 0.5 + 0.5));
     float3 finalSky = lerp(L * 1.85, lerp(L * 0.95, overcastCol, 0.72), rain * 0.85);
-    g_out2D[dtid.xy] = float4(max(finalSky, 0.0), 1.0);
+    finalSky = lerp(float3(0.008, 0.012, 0.022), max(finalSky, 0.0), daylightMask);
+    g_out2D[dtid.xy] = float4(finalSky, 1.0);
 }
 
 // =============================================================================

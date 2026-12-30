@@ -44,6 +44,15 @@ void EnsureRealDxgiLoaded() {
     std::lock_guard<std::mutex> lock(g_loadMutex);
     if (g_realDxgi) return;
 
+    // V22.4: Initialize logger & MinHook outside DllMain (zero file I/O or hooks under Windows Loader Lock!)
+    static bool s_coreInited = false;
+    if (!s_coreInited) {
+        s_coreInited = true;
+        ol::Logger::Init(g_dllDir);
+        ol::Logger::Info("OpenETS2Lighting V22.4 dxgi.dll initialized.");
+        ol::D3D11Hooks::Initialize(g_dllDir);
+    }
+
     // Support optional ReShade chain-loading: if reshade\dxgi.dll exists next to us, chain it!
     std::wstring reshadePath = g_dllDir + L"\\reshade\\dxgi.dll";
     if (GetFileAttributesW(reshadePath.c_str()) != INVALID_FILE_ATTRIBUTES) {
@@ -159,9 +168,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
         g_selfModule = hinstDLL;
         DisableThreadLibraryCalls(hinstDLL);
         g_dllDir = GetModuleDir(hinstDLL);
-        ol::Logger::Init(g_dllDir);
-        ol::Logger::Info("OpenETS2Lighting dxgi.dll attached.");
-        ol::D3D11Hooks::Initialize(g_dllDir);
+        // V22.4: Defer Logger/Config/MinHook init to first DXGI export call (outside Windows Loader Lock!)
     } else if (fdwReason == DLL_PROCESS_DETACH) {
         // CRITICAL: When lpvReserved != nullptr, the process is terminating (ExitProcess).
         // Calling MinHook (SuspendThread/Toolhelp32), D3D11 Release(), SetWindowLongPtrW,

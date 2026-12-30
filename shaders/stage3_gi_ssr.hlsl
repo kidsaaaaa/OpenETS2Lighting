@@ -12,14 +12,15 @@ cbuffer Stage3CB : register(b0) {
     float4 s3_halfSize;   // xy = half GI width/height,  zw = 1/w, 1/h
     float4 s3_passSize;   // xy = current pass src w/h,  zw = 1/w, 1/h
     float4 s3_giParams;   // x = ssgiIntensity, y = ssgiOcclusion, z = ssgiRadiusM, w = ssrIntensity
-    float4 s3_atmoParams; // x = ssrRoadGloss,  y = skyVividness,  z = debugView,   w = cbIsFogLayout (0=24f840f1, 1=99d7c8e7)
-    float4 s3_splitParams;// x = splitPos (0=off), y = frameIndex, z = s2Clearcoat, w = s2SkyIBLStrength
-    float4 s3_cabinParams;// x = s3CabinLight, y = s3GodRays, z = s3Auto24h (0/1), w = s3NightBounce
-    float4 s3_v8Params;   // x = s3ContactShadows, y = s3OpticalGlare, z = s3AtmoMood (0..4), w = pipelineMode (0=legacy, 1=DXR, 2=V14/V15 SVGF)
-    float4 s3_svgfParams; // x = temporalAlpha (0..0.94), y = multiBounce (0..1.35), z = atrousStep/hiZMode, w = hasValidHistory (0/1)
-    float4 s3_cloudParams;// x = s3VolumetricClouds (0..1.6), y = s3CloudShadows (0..1.6), z = s3CloudCoverage (0.15..0.85), w = cloudTimeSec
-    float4 s3_worldFlags; // x = hasCapturedFogCB (0/1), y = useUE5Atmo (0/1), z = useVBGI (0/1), w = hasCapturedCamPos (0/1)
-    float4 s3_v20Params;  // x = s3DistanceShadows (0..1.5), yzw = reserved
+    float4 s3_atmoParams;  // x = ssrRoadGloss,  y = skyVividness,  z = debugView,   w = cbLayout (0=24f840f1, 1=99d7c8e7, 2=747b5579)
+    float4 s3_splitParams; // x = splitPos (0=off), y = frameIndex, z = s2Clearcoat, w = s2SkyIBLStrength
+    float4 s3_cabinParams; // x = s3CabinLight, y = s3GodRays, z = s3Auto24h (0/1), w = s3NightBounce
+    float4 s3_v8Params;    // x = s3ContactShadows, y = s3OpticalGlare, z = s3AtmoMood (0..4), w = pipelineMode (0=legacy, 1=DXR, 2=V14/V15 SVGF)
+    float4 s3_svgfParams;  // x = temporalAlpha (0..0.94), y = multiBounce (0..1.35), z = atrousStep/hiZMode, w = hasValidHistory (0/1)
+    float4 s3_cloudParams; // x = s3VolumetricClouds (0..1.6), y = s3CloudShadows (0..1.6), z = s3CloudCoverage (0.15..0.85), w = cloudTimeSec
+    float4 s3_worldFlags;  // x = hasCapturedFogCB (0/1), y = useUE5Atmo (0/1), z = useVBGI (0/1), w = hasCapturedCamPos (0/1)
+    float4 s3_v20Params;   // x = s3DistanceShadows (0..1.5), y = hasRoadViewInB2 (0/1), z = subpixelJitterActive, w = camPosFreshThisFrame
+    float4 s3_jitterParams;// xy = curJitterPx, zw = prevJitterPx (for jitter-compensated SVGF reprojection!)
 };
 
 // Direct GPU-to-GPU copy of ETS2 1.62's cb0 (from 24f840f1 on rainy days OR 99d7c8e7 on sunny days!)
@@ -112,9 +113,13 @@ float GetNormScale() {
     return 0.28 / GetSceneAvgLum();
 }
 
+bool IsFogLayout() {
+    return abs(s3_atmoParams.w - 1.0) < 0.25;
+}
+
 float3 GetWorldUpVec() {
     float3 rawUp;
-    if (s3_atmoParams.w > 0.5) {
+    if (IsFogLayout()) {
         rawUp = ets_cb0[8].xyz;
     } else if (s3_worldFlags.x > 0.5 && dot(ets_fogCB[8].xyz, ets_fogCB[8].xyz) > 0.25) {
         rawUp = ets_fogCB[8].xyz;
@@ -126,7 +131,7 @@ float3 GetWorldUpVec() {
 }
 
 float3 GetSunDirVec(out bool hasSun) {
-    if (s3_atmoParams.w > 0.5) {
+    if (IsFogLayout()) {
         float3 rawSun = ets_cb0[7].xyz;
         float len2 = dot(rawSun, rawSun);
         if (len2 > 0.25) {
@@ -150,7 +155,9 @@ float GetWorldNormalY(float3 viewN) {
 }
 
 float GetGlobalRain() {
-    return (s3_atmoParams.w > 0.5) ? 0.0 : saturate(ets_cb0[10].z * 6.0);
+    if (IsFogLayout()) return 0.0;
+    float raw = (s3_atmoParams.w > 1.5) ? ets_cb0[8].z : ets_cb0[10].z;
+    return saturate(raw * 6.0);
 }
 
 float2 WrapMod2(float2 x, float period) {
@@ -187,7 +194,7 @@ float2 EvalRaindropRipples(float3 viewPos, float timeSec) {
     if (distFade <= 0.002) return float2(0.0, 0.0);
     // Rotate viewPos into world-aligned horizontal XZ AND add wrapped camWorldPos.xz (ZERO turn OR drive slide!)
     float2 surfXZ = viewPos.xz;
-    if (s3_atmoParams.w < 0.5) {
+    if (!IsFogLayout()) {
         surfXZ = float2(dot(ets_cb0[4].xyz, viewPos), dot(ets_cb0[6].xyz, viewPos));
     }
     surfXZ += GetEarthCamXZ(256.0);
@@ -228,9 +235,69 @@ float2 ProjectViewPosWithMeta(float3 viewPos, float4 mCB0, float4 mCB1, float4 m
     return (etsUV * gbufScale) * s3_fullSize.zw;
 }
 
-// Exact World-Fixed Orthonormal Basis Camera-Rotation Reprojection (Cur View Space -> Prev Frame UV & Normal!)
-// Reconstructs exact 3D camera rotation (Yaw + Pitch + Roll) directly from live (worldUp, sunDir) metadata
-// with ZERO extra D3D11 matrix hooks, plus automatic hard camera-cut detection (F1<->F2 switch / teleport)!
+// V21.2 Self-Verifying Rigid ModelView/WorldToView Extractor (auto-detects k in {0,1,2} across ALL ETS2 1.62 VS layouts!)
+bool ExtractV2WFromRoadVSCB(float3 worldUp, out float3 R0, out float3 R1, out float3 R2) {
+    R0 = float3(1.0, 0.0, 0.0);
+    R1 = float3(0.0, 1.0, 0.0);
+    R2 = float3(0.0, 0.0, 1.0);
+    bool found = false;
+    [unroll]
+    for (int k = 0; k < 3; ++k) {
+        if (!found) {
+            float4 r0 = ets_fogCB[k + 0];
+            float4 r1 = ets_fogCB[k + 1];
+            float4 r2 = ets_fogCB[k + 2];
+            float4 r3 = ets_fogCB[k + 3];
+            bool row3OK = (abs(r3.w - 1.0) < 0.02) && (dot(r3.xyz, r3.xyz) < 1e-3);
+            bool lenOK  = (abs(dot(r0.xyz, r0.xyz) - 1.0) < 0.05) &&
+                          (abs(dot(r1.xyz, r1.xyz) - 1.0) < 0.05) &&
+                          (abs(dot(r2.xyz, r2.xyz) - 1.0) < 0.05);
+            bool ortOK  = (abs(dot(r0.xyz, r1.xyz)) < 0.05) && (abs(dot(r0.xyz, r2.xyz)) < 0.05);
+            if (row3OK && lenOK && ortOK) {
+                float3 c0 = float3(r0.x, r1.x, r2.x);
+                float3 c1 = float3(r0.y, r1.y, r2.y);
+                float3 c2 = float3(r0.z, r1.z, r2.z);
+                if (dot(c1, worldUp) > 0.96) {
+                    R0 = normalize(c0);
+                    R1 = normalize(c1);
+                    R2 = normalize(c2);
+                    found = true;
+                }
+            }
+        }
+    }
+    return found;
+}
+
+bool GetCurrentFullViewToWorld(float3 worldUp, out float3 R0, out float3 R1, out float3 R2) {
+    R0 = float3(1.0, 0.0, 0.0);
+    R1 = float3(0.0, 1.0, 0.0);
+    R2 = float3(0.0, 0.0, 1.0);
+    bool ok = false;
+    if (!IsFogLayout()) {
+        float3 a0 = SafeFinite3(ets_cb0[4].xyz, float3(0.0, 0.0, 0.0));
+        float3 a1 = SafeFinite3(ets_cb0[5].xyz, float3(0.0, 0.0, 0.0));
+        float3 a2 = SafeFinite3(ets_cb0[6].xyz, float3(0.0, 0.0, 0.0));
+        bool lenOK = (abs(dot(a0, a0) - 1.0) < 0.06) &&
+                     (abs(dot(a1, a1) - 1.0) < 0.06) &&
+                     (abs(dot(a2, a2) - 1.0) < 0.06);
+        bool ortOK = (abs(dot(a0, a1)) < 0.06) && (abs(dot(a0, a2)) < 0.06);
+        if (lenOK && ortOK) {
+            R0 = normalize(a0);
+            R1 = normalize(a1);
+            R2 = normalize(a2);
+            ok = true;
+        }
+    } else if (s3_v20Params.y > 0.5) {
+        ok = ExtractV2WFromRoadVSCB(worldUp, R0, R1, R2);
+    }
+    return ok;
+}
+
+// V21.2 Exact 6-DOF (3D Rotation + 3D Camera Translation) SVGF Reprojection (Cur View Space -> Prev Frame UV & Normal!)
+// - Uses exact full 3x3 ViewToWorld (24f840f1 rainy OR Road VS CB0 sunny) + 3D camWorldPos delta when available
+//   (works 24/7 day/night/rain/noon, locks cabin pixels to moving cab while tracking Earth-static road/buildings at 120 km/h!)
+// - Falls back seamlessly to exact world-fixed (worldUp, sunDir) 3D rotation when ViewToWorld is unavailable.
 void ReprojectToPrevFrame(float3 curViewPos, float3 curViewN,
                           out float2 prevUV, out float3 curNInPrev, out float prevExpectedZ, out bool hardCut) {
     prevUV        = float2(-2.0, -2.0);
@@ -243,6 +310,8 @@ void ReprojectToPrevFrame(float3 curViewPos, float3 curViewN,
     float4 curM0  = g_sceneLum.Load(int3(0, 0, 0));
     float4 curM1  = g_sceneLum.Load(int3(1, 0, 0));
     float4 curM3  = g_sceneLum.Load(int3(3, 0, 0));
+    float4 curM8  = g_sceneLum.Load(int3(8, 0, 0));
+    float4 curM9  = g_sceneLum.Load(int3(9, 0, 0));
 
     float4 prevM0 = g_aux0.Load(int3(0, 0, 0));
     float4 prevM1 = g_aux0.Load(int3(1, 0, 0));
@@ -250,6 +319,8 @@ void ReprojectToPrevFrame(float3 curViewPos, float3 curViewN,
     float4 prevM3 = g_aux0.Load(int3(3, 0, 0));
     float4 prevM4 = g_aux0.Load(int3(4, 0, 0)); // prev ets_cb0[0]
     float4 prevM5 = g_aux0.Load(int3(5, 0, 0)); // prev ets_cb0[1]
+    float4 prevM8 = g_aux0.Load(int3(8, 0, 0));
+    float4 prevM9 = g_aux0.Load(int3(9, 0, 0));
 
     float3 curUp   = SafeFinite3(curM1.rgb, float3(0.0, 1.0, 0.0));
     float3 prevUp  = SafeFinite3(prevM1.rgb, float3(0.0, 1.0, 0.0));
@@ -278,10 +349,37 @@ void ReprojectToPrevFrame(float3 curViewPos, float3 curViewN,
         return;
     }
 
+    bool   hasCamPos = (curM8.w > 0.5) && (prevM8.w > 0.5);
+    float3 dCamW     = hasCamPos ? (SafeFinite3(curM8.xyz, 0.0) - SafeFinite3(prevM8.xyz, 0.0)) : float3(0.0, 0.0, 0.0);
+    // Hard teleport / F1<->F2 camera jump guard (> 12m in a single frame -> instant clean reset!)
+    if (hasCamPos && dot(dCamW, dCamW) > 144.0) {
+        return;
+    }
+    // 1st-person truck cabin (<3.0m) moves WITH the camera (pure rotation); exterior (>4.5m) is Earth-static (full 6-DOF!)
+    float extMoveMask = smoothstep(3.0, 4.5, abs(curViewPos.z));
+
     float3 prevViewPos = curViewPos;
     curNInPrev = curViewN;
 
-    if (curHasSun && abs(dot(curUp, curSun)) < 0.985 && abs(dot(prevUp, prevSun)) < 0.985) {
+    bool hasFullV2W = (curM9.w > 0.5) && (prevM9.w > 0.5);
+    if (hasFullV2W) {
+        float3 cR0 = SafeFinite3(curM9.xyz, float3(1.0, 0.0, 0.0));
+        float3 cR1 = SafeFinite3(g_sceneLum.Load(int3(10, 0, 0)).xyz, float3(0.0, 1.0, 0.0));
+        float3 cR2 = SafeFinite3(g_sceneLum.Load(int3(11, 0, 0)).xyz, float3(0.0, 0.0, 1.0));
+        float3 pR0 = SafeFinite3(prevM9.xyz, float3(1.0, 0.0, 0.0));
+        float3 pR1 = SafeFinite3(g_aux0.Load(int3(10, 0, 0)).xyz, float3(0.0, 1.0, 0.0));
+        float3 pR2 = SafeFinite3(g_aux0.Load(int3(11, 0, 0)).xyz, float3(0.0, 0.0, 1.0));
+
+        if (dot(cR0, pR0) < 0.65 || dot(cR1, pR1) < 0.82 || dot(cR2, pR2) < 0.65) {
+            return;
+        }
+        float3 wPosCur  = float3(dot(cR0, curViewPos), dot(cR1, curViewPos), dot(cR2, curViewPos));
+        float3 wPosPrev = wPosCur + (hasCamPos ? (dCamW * extMoveMask) : float3(0.0, 0.0, 0.0));
+        prevViewPos     = pR0 * wPosPrev.x + pR1 * wPosPrev.y + pR2 * wPosPrev.z;
+
+        float3 wN       = float3(dot(cR0, curViewN), dot(cR1, curViewN), dot(cR2, curViewN));
+        curNInPrev      = normalize(pR0 * wN.x + pR1 * wN.y + pR2 * wN.z + 1e-6);
+    } else if (curHasSun && abs(dot(curUp, curSun)) < 0.985 && abs(dot(prevUp, prevSun)) < 0.985) {
         float3 cR = normalize(cross(curUp, curSun));
         float3 cF = cross(cR, curUp);
         float3 pR = normalize(cross(prevUp, prevSun));
@@ -301,6 +399,10 @@ void ReprojectToPrevFrame(float3 curViewPos, float3 curViewN,
     bool prevFrustumOK = (abs(prevM4.z * prevM2.z) > 1e-6) && (abs(prevM4.w * prevM2.w) > 1e-6) &&
                          (prevM5.x > 16.0) && (prevM5.y > 16.0);
     prevUV        = prevFrustumOK ? ProjectViewPosWithMeta(prevViewPos, prevM4, prevM5, prevM2) : ViewPosToTexUV(prevViewPos);
+    if (s3_v20Params.z > 0.5) {
+        // V22.4: Compensate sub-pixel viewport jitter delta (cur -> prev) so SVGF reflections stay dead-steady under DLSS/TAA!
+        prevUV += (s3_jitterParams.zw - s3_jitterParams.xy) * s3_fullSize.zw;
+    }
     prevExpectedZ = prevViewPos.z;
     hardCut       = false;
 }
@@ -425,7 +527,7 @@ float4 PS_ComputeSceneAvgLum(VSOut i) : SV_Target {
         float  skyL   = max(Luma(rawSky), 1e-4);
         float3 normSky = clamp((rawSky / skyL) * 0.65, 0.05, 1.50);
         return float4(normSky, GetGlobalRain());
-    } else if (col >= 7) {
+    } else if (col == 7) {
         // V18 Live Telemetry + Cockpit Fraction: .x=cabinRatio, .y=frustumOK, .z=rainLevel, .w=dualFogCB
         float cabCnt = 0.0;
         [loop]
@@ -438,6 +540,19 @@ float4 PS_ComputeSceneAvgLum(VSOut i) : SV_Target {
             }
         }
         return float4(cabCnt * (1.0 / 64.0), HasValidETS2Frustum() ? 1.0 : 0.0, GetGlobalRain(), s3_worldFlags.x);
+    } else if (col == 8) {
+        // V22.4: Only mark camPos valid for 6-DOF SVGF when freshly captured THIS frame (prevents tunnel-exit >12m SVGF reset!)
+        float3 cPos = ets_camCB[0].xyz;
+        uint3  eb   = asuint(cPos) & 0x7F800000u;
+        bool   ok   = (s3_v20Params.w > 0.5) && all(eb != 0x7F800000u);
+        return ok ? float4(cPos, 1.0) : float4(0.0, 0.0, 0.0, 0.0);
+    } else if (col >= 9) {
+        // V21.2 Exact Full 3x3 ViewToWorld Rows (col 9=R0 + valid flag, col 10=R1, col 11=R2)
+        float3 R0, R1, R2;
+        bool v2wOK = GetCurrentFullViewToWorld(worldUp, R0, R1, R2);
+        if (col == 9)  return float4(R0, v2wOK ? 1.0 : 0.0);
+        if (col == 10) return float4(R1, 0.0);
+        return float4(R2, 0.0);
     }
 
     float logSum = 0.0;
@@ -993,9 +1108,11 @@ SVGFTemporalMRT PS_ReSTIR_SpatialTemporal(VSOut i) {
     float2 bestPrevUV    = reprojUV;
     float  geoConfidence = 0.0;
 
+    bool jitterActive = (s3_v20Params.z > 0.5);
     if (!hardCut && s3_svgfParams.x > 0.005 && all(reprojUV >= 0.002) && all(reprojUV <= 0.998)) {
-        float depthTol = max(0.18, curDist * 0.058);
-        // 5-tap micro-search catches slight sub-pixel / truck forward translation shifts cleanly
+        float depthTol = max(jitterActive ? 0.22 : 0.18, curDist * (jitterActive ? 0.072 : 0.058));
+        float nMinDot  = jitterActive ? 0.82 : 0.86;
+        // 5-tap micro-search catches slight sub-pixel / jitter / truck forward translation shifts cleanly
         static const float2 kMicroOffs[5] = {
             float2(0.0, 0.0), float2(1.25, 0.0), float2(-1.25, 0.0), float2(0.0, 1.25), float2(0.0, -1.25)
         };
@@ -1010,8 +1127,8 @@ SVGFTemporalMRT PS_ReSTIR_SpatialTemporal(VSOut i) {
             if (dDiff > depthTol) continue;
             float3 pN    = normalize(pDN.xyz);
             float  nDot  = dot(pN, curNInPrev);
-            if (nDot < 0.86) continue;
-            float score = (1.0 - dDiff / depthTol) * saturate((nDot - 0.86) / 0.14) * ((m == 0) ? 1.08 : 0.96);
+            if (nDot < nMinDot) continue;
+            float score = (1.0 - dDiff / depthTol) * saturate((nDot - nMinDot) / max(1.0 - nMinDot, 0.05)) * ((m == 0) ? 1.08 : 0.96);
             if (score > bestScore) {
                 bestScore  = score;
                 bestPrevUV = muv;
@@ -1188,7 +1305,7 @@ float ValueNoise2D_Tiled(float2 p, float period) {
 // V20.0 Earth-Locked Horizontal XZ 2-Octave Macro Variation (ZERO turn OR driving drift!)
 float EvalRoadMacroBreakup(float3 viewPos) {
     float2 surfXZ = viewPos.xz;
-    if (s3_atmoParams.w < 0.5) {
+    if (!IsFogLayout()) {
         surfXZ = float2(dot(ets_cb0[4].xyz, viewPos), dot(ets_cb0[6].xyz, viewPos));
     }
     surfXZ += GetEarthCamXZ(1024.0);
@@ -1225,29 +1342,35 @@ struct SurfaceMaterial {
 
 SurfaceMaterial ClassifySurfaceMaterial(float3 albedo, float3 specColor, float shininess,
                                         float worldNY, float puddleRaw, float rainLevel,
-                                        float microGrad, float macroBreakup) {
+                                        float microGrad, float macroBreakup, uint4 packed) {
     SurfaceMaterial m;
     float albedoLum  = Luma(albedo);
     float specLum    = Luma(specColor);
     float albMax     = max(albedo.r, max(albedo.g, albedo.b));
     float albMin     = min(albedo.r, min(albedo.g, albedo.b));
     float albChroma  = albMax - albMin;
+    float relChroma  = albChroma / max(albMax, 1e-4);
     float specMax    = max(specColor.r, max(specColor.g, specColor.b));
     float specMin    = min(specColor.r, min(specColor.g, specColor.b));
     float specChroma = specMax - specMin;
     float upRoad     = smoothstep(0.58, 0.86, worldNY);
 
-    // 1. Foliage / Vegetation (grass, pines, bushes — upper albedoLum guard protects vivid green highway signs!)
+    // 1. V21.3 Hardware-Gated Foliage / Vegetation Classifier:
+    //    - noRgbe uses (packed.y & 0x1Fu) so roads writing packed.y=32u stay non-RGBE while RGBE green signs/paint stay exempt!
+    //    - leafMeta uses trans7 (packed.w & 0x7Fu) written exclusively by eut2.leaves* -> catches bright & autumn yellow leaves!
+    //    - vegChroma gates green heuristics so dark greenish wet asphalt NEVER misclassifies as vegetation!
+    float noRgbe    = (packed.x == 0u && (packed.y & 0x1Fu) == 0u) ? 1.0 : 0.0;
+    float leafMeta  = ((packed.w & 0x7Fu) != 0u) ? 1.0 : 0.0;
     float normGreen = albedo.g / max(albedo.r + albedo.b, 1e-4);
-    float grassMask = smoothstep(0.56, 0.78, normGreen) * (1.0 - smoothstep(0.14, 0.28, albedoLum));
+    float vegChroma = smoothstep(0.38, 0.68, relChroma);
+    float grassMask = smoothstep(0.56, 0.78, normGreen) * (1.0 - smoothstep(0.14, 0.28, albedoLum)) * vegChroma;
     float leafG     = saturate((albedo.g - albedo.b) * 2.5) * smoothstep(0.0, 0.14, albedo.g - albedo.r * 0.74) * (1.0 - smoothstep(0.16, 0.30, albedoLum));
-    m.wFoliage      = saturate(max(max(greenExcessCheck(albedo) * (1.0 - smoothstep(0.16, 0.30, albedoLum)), leafG), grassMask)) * step(shininess, 75.0);
+    m.wFoliage      = saturate(max(leafMeta, max(max(greenExcessCheck(albedo) * vegChroma * (1.0 - smoothstep(0.16, 0.30, albedoLum)), leafG), grassMask))) * noRgbe * step(shininess, 75.0);
     float nonLeaf   = 1.0 - m.wFoliage;
 
     // 2. Bare Conductor Metal / Chrome / Brushed Aluminum / Galvanized Rail
     // Uses RELATIVE chroma so dark saturated truck paint (dark purple/black Scania, albedoLum < 0.15 or relChroma > 0.20)
     // is NEVER misclassified as bare metal!
-    float relChroma        = albChroma / max(albMax, 1e-4);
     float specRelChroma    = specChroma / max(specMax, 1e-4);
     float specToAlb        = specLum / max(albedoLum, 0.06);
     float brightNeutralAlb = smoothstep(0.15, 0.24, albedoLum) * smoothstep(0.20, 0.08, relChroma);
@@ -1479,7 +1602,7 @@ float4 PS_SSPT_GlossyRefl(VSOut i) : SV_Target {
     float3 viewPos      = TexUVToViewPos(i.uv, viewZ);
     float  macroBreakup = EvalRoadMacroBreakup(viewPos);
     SurfaceMaterial mat = ClassifySurfaceMaterial(albedo, specGloss.rgb, shininess, worldNY,
-                                                  puddleRaw, rainLevel, microGrad, macroBreakup);
+                                                  puddleRaw, rainLevel, microGrad, macroBreakup, packed);
 
     // V19.8 Material-Aware SSR Early-Reject + 28-Step Wet-Road Vertical Object Reflections:
     //   - Dry matte concrete, foliage, dry asphalt & coarse stony crowns (high microGrad, 0 puddle) still early-reject (0 rays)!
@@ -1510,7 +1633,7 @@ float4 PS_SSPT_GlossyRefl(VSOut i) : SV_Target {
     float3 reflN = viewN;
     if (isWetRoad && max(wetness, rainLevel * 0.25) > 0.10 && dist < 85.0) {
         float2 rip   = EvalRaindropRipples(viewPos, s3_cloudParams.w);
-        float ripAmp = saturate(max(wetness, 0.24) * 1.15) * (1.0 - smoothstep(18.0, 85.0, dist)) * 0.036;
+        float ripAmp = saturate(max(wetness, 0.24) * 1.15) * (1.0 - smoothstep(18.0, 46.0, dist)) * 0.050;
         reflN = normalize(viewN + float3(rip.x * ripAmp, 0.0, rip.y * ripAmp));
     }
 
@@ -1607,10 +1730,12 @@ float4 PS_SVGF_ReflTemporal(VSOut i) : SV_Target {
     ReprojectToPrevFrame(curViewPos, curN, reprojUV, curNInPrev, expectedPrevZ, hardCut);
 
     if (!hardCut && all(reprojUV >= 0.002) && all(reprojUV <= 0.998)) {
+        bool jitterActive = (s3_v20Params.z > 0.5);
         float4 pDN = g_aux1.SampleLevel(g_ptClamp, reprojUV, 0);
         if (!IsSkyDepthNormal(pDN.xyz, pDN.w)) {
-            float depthTol = max(0.16, curDist * 0.05);
-            if (abs(pDN.w - expectedPrevZ) < depthTol && dot(normalize(pDN.xyz), curNInPrev) > 0.88) {
+            float depthTol = max(jitterActive ? 0.20 : 0.16, curDist * (jitterActive ? 0.062 : 0.05));
+            float nMinDot  = jitterActive ? 0.84 : 0.88;
+            if (abs(pDN.w - expectedPrevZ) < depthTol && dot(normalize(pDN.xyz), curNInPrev) > nMinDot) {
                 float4 prevRefl = g_aux2.SampleLevel(g_linClamp, reprojUV, 0);
                 prevRefl = float4(SafeFinite3(max(prevRefl.rgb, 0.0), curRefl.rgb), SafeFinite1(saturate(prevRefl.a), curRefl.a));
                 float4 clampedPrev = clamp(prevRefl, max(0.0, nbMean - nbSigma * 1.35), nbMean + nbSigma * 1.35);
@@ -1721,19 +1846,35 @@ float4 PS_VolumetricSunShafts(VSOut i) : SV_Target {
         return float4(0.0, 0.0, 0.0, 1.0);
     }
 
+    // V21.1 CABIN ZERO-BLEED + TIGHT PHYSICAL SOLAR-CONE VOLUMETRIC GOD-RAYS!
+    // 1. Strictly zero-out shafts on 1st-person cabin interior pixels (< 2.4m) so white beams NEVER streak across dashboard/steering wheel!
+    // 2. Gate every marched sky sample by a tight 32-deg solar angular cone + bright sun threshold so ordinary blue sky NEVER turns into a grey veil!
+    // 3. Zero-floor forward Mie scattering kills global off-axis milky haze across the windshield!
+    float4 curDN = g_tex1.SampleLevel(g_ptClamp, i.uv, 0);
+    float  cabinShaftClear = IsSkyDepthNormal(curDN.xyz, curDN.w) ? 1.0 : smoothstep(2.4, 5.2, abs(curDN.w));
+    if (cabinShaftClear <= 0.005) {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+
+    float3 pixDir = normalize(TexUVToViewPos(i.uv, -1.0));
+    float  sunCos = saturate(dot(pixDir, sunDir));
+    if (sunCos < 0.50) {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+
     float3 projSun = float3(sunDir.x, sunDir.y, min(sunDir.z, -0.18));
     float2 sunUV   = ViewPosToTexUV(projSun * 100.0);
-    float  offscreenFade = 1.0 - smoothstep(1.35, 4.80, length(sunUV - 0.5));
+    float  offscreenFade = 1.0 - smoothstep(1.20, 3.60, length(sunUV - 0.5));
     if (offscreenFade <= 0.005) {
         return float4(0.0, 0.0, 0.0, 1.0);
     }
 
     float2 deltaUV    = sunUV - i.uv;
     float  deltaLen   = length(deltaUV);
-    float2 marchDelta = (deltaLen > 0.58) ? (deltaUV * (0.58 / max(deltaLen, 1e-4))) : deltaUV;
+    float2 marchDelta = (deltaLen > 0.48) ? (deltaUV * (0.48 / max(deltaLen, 1e-4))) : deltaUV;
 
     static const int SHAFT_STEPS = 28;
-    float2 stepUV = marchDelta * (0.96 / float(SHAFT_STEPS));
+    float2 stepUV = marchDelta * (0.94 / float(SHAFT_STEPS));
     float  jitter = IGN(i.pos.xy);
 
     float3 accum = 0.0;
@@ -1747,26 +1888,29 @@ float4 PS_VolumetricSunShafts(VSOut i) : SV_Target {
 
         float4 sDN = g_tex1.SampleLevel(g_ptClamp, pUV, 0);
         if (IsSkyDepthNormal(sDN.xyz, sDN.w)) {
-            float3 skyRad = SafeFinite3(max(g_tex0.SampleLevel(g_linClamp, pUV, 0).rgb, 0.0), 0.0);
-            float  lum = Luma(skyRad);
-            float  brightGate = smoothstep(0.14, 0.68, lum);
-            accum += ClampRadianceSoft(skyRad, 4.5) * (brightGate * decay);
+            float3 pDir      = normalize(TexUVToViewPos(pUV, -1.0));
+            float  sCos      = saturate(dot(pDir, sunDir));
+            float  solarCone = pow(smoothstep(0.84, 0.992, sCos), 2.4);
+            if (solarCone > 0.002) {
+                float3 skyRad     = SafeFinite3(max(g_tex0.SampleLevel(g_linClamp, pUV, 0).rgb, 0.0), 0.0);
+                float  lum        = Luma(skyRad);
+                float  brightGate = smoothstep(0.42, 1.35, lum);
+                accum += ClampRadianceSoft(skyRad, 4.0) * (brightGate * solarCone * decay);
+            }
         }
         wSum  += decay;
-        decay *= 0.945;
+        decay *= 0.940;
     }
 
     float3 rawShaft = accum / max(wSum, 1e-4);
 
-    float3 pixDir   = normalize(TexUVToViewPos(i.uv, -1.0));
-    float  sunCos   = saturate(dot(pixDir, sunDir));
-    float  miePhase = 0.26 + 0.74 * pow(sunCos, 2.4);
-
+    // Zero-floor physical forward Mie phase (crisp Tyndall shafts near the sun, 0.00 grey fog elsewhere!)
+    float  miePhase  = pow(sunCos, 5.5) * 0.68 + pow(sunCos, 22.0) * 0.72;
     float  goldenT   = 1.0 - smoothstep(0.14, 0.45, sunElev);
-    float3 shaftTint = lerp(float3(1.14, 1.06, 0.92), float3(1.48, 0.86, 0.42), goldenT);
-    float  elevBoost = lerp(1.35, 2.40, goldenT);
+    float3 shaftTint = lerp(float3(1.12, 1.05, 0.92), float3(1.48, 0.86, 0.42), goldenT);
+    float  elevBoost = lerp(1.15, 2.05, goldenT);
 
-    float3 finalShaft = rawShaft * shaftTint * (miePhase * elevBoost * daylightMask * aboveHoriz * forwardFade * offscreenFade);
+    float3 finalShaft = rawShaft * shaftTint * (miePhase * elevBoost * daylightMask * aboveHoriz * forwardFade * offscreenFade * cabinShaftClear);
     return float4(SafeFinite3(max(finalShaft, 0.0), 0.0), 1.0);
 }
 
@@ -1828,23 +1972,29 @@ float EvalCloudShadowEarth(float3 viewPos, float3 worldUp, float3 sunDir, float 
     float3 V_r = rawR * rsqrt(rLen2);
     float3 V_f = cross(V_r, V_u);
 
-    // Exact Earth-locked 3D coordinates (rotation-invariant AND V20.0 translation-locked to ets_camCB!)
-    float camAlt   = (s3_atmoParams.w > 0.5) ? SafeFinite1(ets_cb0[8].w, 0.0) : 0.0;
+    // V22.4 Exact Earth-locked 3D coordinates: use TRUE worldSunDir = ViewToWorld * sunDir (ZERO steering drift!)
+    float camAlt   = IsFogLayout() ? SafeFinite1(ets_cb0[8].w, 0.0) : 0.0;
     float earthX   = dot(viewPos, V_r);
     float earthY   = dot(viewPos, V_u) + camAlt;
     float earthZ   = dot(viewPos, V_f);
     if (s3_worldFlags.w > 0.5) {
-        float3 camW = SafeFinite3(ets_camCB[0].xyz, 0.0);
-        float3 wSun = SafeFinite3(ets_camCB[1].xyz, 0.0);
-        if (dot(wSun, wSun) > 0.25) {
-            float3 wSunN = normalize(wSun);
-            float3 rawWR = cross(float3(0.0, 1.0, 0.0), wSunN);
-            float  wr2   = dot(rawWR, rawWR);
-            if (wr2 > 1e-5) {
-                float3 W_r = rawWR * rsqrt(wr2);
-                float3 W_f = cross(W_r, float3(0.0, 1.0, 0.0));
-                earthX += dot(camW, W_r);
-                earthZ += dot(camW, W_f);
+        float4 m9 = g_sceneLum.Load(int3(9, 0, 0));
+        if (m9.w > 0.5) {
+            float3 R0   = SafeFinite3(m9.xyz, float3(1.0, 0.0, 0.0));
+            float3 R1   = SafeFinite3(g_sceneLum.Load(int3(10, 0, 0)).xyz, float3(0.0, 1.0, 0.0));
+            float3 R2   = SafeFinite3(g_sceneLum.Load(int3(11, 0, 0)).xyz, float3(0.0, 0.0, 1.0));
+            float3 camW = SafeFinite3(ets_camCB[0].xyz, 0.0);
+            float3 wSun = float3(dot(R0, sunDir), dot(R1, sunDir), dot(R2, sunDir));
+            if (dot(wSun, wSun) > 0.25) {
+                float3 wSunN = normalize(wSun);
+                float3 rawWR = cross(float3(0.0, 1.0, 0.0), wSunN);
+                float  wr2   = dot(rawWR, rawWR);
+                if (wr2 > 1e-5) {
+                    float3 W_r = rawWR * rsqrt(wr2);
+                    float3 W_f = cross(W_r, float3(0.0, 1.0, 0.0));
+                    earthX += dot(camW, W_r);
+                    earthZ += dot(camW, W_f);
+                }
             }
         }
     }
@@ -2016,10 +2166,12 @@ float4 PS_CompositeStage3HDR(VSOut i) : SV_Target {
         }
 
         skyCol += godRayHDR * 0.24 + opticalGlare * 0.30;
-        // V18 Cockpit Anti-Blowout: keeps Weather 3.x clouds crisp through the windshield when inside dark cabin!
+        // V21.1 Crystal-Clear Cockpit Sky Parity: keep sky vivid from inside the cabin (no grey veil, only extreme highlight protection!)
         float skyCabRatio = SafeFinite1(g_sceneLum.Load(int3(7, 0, 0)).x, 0.0);
         if (skyCabRatio > 0.18 && daylightMask > 0.05) {
-            skyCol *= lerp(1.0, 0.85, smoothstep(0.18, 0.45, skyCabRatio) * daylightMask);
+            float skyL    = max(Luma(skyCol), 1e-5);
+            float skyComp = (skyL > 1.45) ? (1.45 + (skyL - 1.45) / (1.0 + (skyL - 1.45) * 0.35)) : skyL;
+            skyCol *= lerp(1.0, (skyComp / skyL) * 0.97, smoothstep(0.18, 0.45, skyCabRatio) * daylightMask);
         }
         return float4(SafeFinite3(max(skyCol * invNormScale, 0.0), origHDRRaw), origAlpha);
     }
@@ -2438,7 +2590,7 @@ float4 PS_CompositeStage3HDR(VSOut i) : SV_Target {
 
         float macroBreakup = EvalRoadMacroBreakup(viewPos);
         SurfaceMaterial mat = ClassifySurfaceMaterial(albedo, specColor, shininess, worldNY,
-                                                      puddleRaw, rainLevel, microGrad, macroBreakup);
+                                                      puddleRaw, rainLevel, microGrad, macroBreakup, packed);
         float roughness = mat.roughness;
         float specLum   = Luma(specColor);
 
@@ -2482,14 +2634,9 @@ float4 PS_CompositeStage3HDR(VSOut i) : SV_Target {
                                 * ((backSunFol * 0.40 * bentAO + crownMidBand * 0.15) * lerp(0.35, 1.0, saturate(trueSunlitMask + 0.25)))
                                 * (hasSun ? 1.0 : 0.18);
 
-            // V21.1 FIX: the waxy sky sheen is added as unshadowed sky radiance, so it MUST scale with the
-            // leaf's own reflectance. Previously a grazing-angle wet leaf received up to ~0.10 of raw sky
-            // (about 5x its own lit luminance) -> dark rain-soaked canopies turned flat grey-white.
-            // Rain now *lowers* the sheen instead of raising it: wet foliage reads darker, and the real
-            // water film is already covered by the specular/water-film path, not by added sky radiance.
-            float  folAlbLum   = saturate(Luma(albedo));
-            float  waxRoughMask = pow(f1, 3.6) * crownTop * bentAO * lerp(0.065, 0.030, saturate(rainLevel))
-                                * saturate(folAlbLum * 7.0);
+            // V21.3 Calmed rainy leaf cuticle sheen & silhouette wrap (scaled by leaf albedo -> ZERO white tree glare in rain!)
+            float  folAlbLum    = saturate(Luma(albedo));
+            float  waxRoughMask = pow(f1, 3.6) * crownTop * bentAO * lerp(0.060, 0.025, saturate(rainLevel)) * saturate(folAlbLum * 7.0);
             float3 leafWaxCol   = ClampRadianceSoft(liveSkyDome * float3(0.92, 0.98, 1.04), 1.45) * waxRoughMask;
 
             // Backlit 1px silhouette sky-edge diffraction light-wrap (reuses hoisted skyAdj4, distance-faded to prevent far forest shimmer!)
@@ -2497,10 +2644,7 @@ float4 PS_CompositeStage3HDR(VSOut i) : SV_Target {
             if (mat.wFoliage > 0.30 && dist > 3.5 && dist < 130.0 && skyAdj4 > 0.01) {
                 float  edgeW    = saturate(skyAdj4 * 2.0) * (1.0 - smoothstep(42.0, 130.0, dist));
                 float3 skyTintE = lerp(liveSkyDome * float3(0.95, 1.02, 0.90), float3(1.12, 1.20, 0.72), saturate(backSunFol * 1.4));
-                // V21.1: also scale the silhouette light-wrap by leaf reflectance and tone it down,
-                // otherwise bright overcast sky paints hollow white rims around every dark canopy.
-                edgeWrapCol     = ClampRadianceSoft(skyTintE * max(albedo, float3(0.04, 0.06, 0.03)) * 1.25, 0.38)
-                                * (edgeW * 0.13) * saturate(folAlbLum * 9.0);
+                edgeWrapCol     = ClampRadianceSoft(skyTintE * max(albedo, float3(0.04, 0.06, 0.03)) * 1.25, 0.38) * (edgeW * 0.13) * saturate(folAlbLum * 9.0);
             }
 
             resultNorm += (leafBounce + leafWaxCol + edgeWrapCol) * folW;
@@ -2533,7 +2677,7 @@ float4 PS_CompositeStage3HDR(VSOut i) : SV_Target {
         float2 rainRipVec = float2(0.0, 0.0);
         if (puddlePatch > 0.08 && roadUpMask > 0.1 && dist < 85.0) {
             rainRipVec = EvalRaindropRipples(viewPos, s3_cloudParams.w);
-            float rAmp = saturate(puddlePatch * 1.35) * (1.0 - smoothstep(18.0, 85.0, dist)) * 0.068;
+            float rAmp = saturate(puddlePatch * 1.35) * (1.0 - smoothstep(18.0, 46.0, dist)) * 0.085;
             skyReflDir = normalize(viewR + float3(rainRipVec.x * rAmp, 0.0, rainRipVec.y * rAmp));
         }
 
@@ -2557,7 +2701,7 @@ float4 PS_CompositeStage3HDR(VSOut i) : SV_Target {
             resultNorm *= lerp(1.0, lerp(0.76, puddleDark, puddlePatch), wetDarkMask * roadUpMask * wetDistFade);
 
             float3 liveCubeRefl = analIBL;
-            if (s3_atmoParams.w < 0.5) {
+            if (!IsFogLayout()) {
                 float3 wRefl = normalize(float3(
                     dot(ets_cb0[4].xyz, skyReflDir),
                     dot(ets_cb0[5].xyz, skyReflDir),
@@ -2573,13 +2717,13 @@ float4 PS_CompositeStage3HDR(VSOut i) : SV_Target {
             float3 wetSkyCol  = lerp(neutralSky * float3(0.98, 0.99, 1.01), neutralCub, 0.72) * lerp(0.46, 0.96, puddlePatch);
 
             // Standing puddles let diffused planarCol + rough SSR shine; damp crowns only give broken rough sheen!
-            float  puddleSkyW = waterFres * lerp(0.06, 0.44, puddlePatch) * saturate(puddlePatch * 1.6) * roadUpMask
+            float  puddleSkyW = waterFres * lerp(0.07, 0.52, puddlePatch) * saturate(puddlePatch * 1.75) * roadUpMask
                               * (1.0 - ssrConf * 0.72) * lerp(1.0, 0.28, nativePlanar) * wetVis * wetDistFade;
-            float  crownSheen = pow(f1, 4.4) * 0.095 * wetCrownMask * (0.45 + 0.55 * macroBreakup) * wetVis * wetDistFade;
+            float  crownSheen = pow(f1, 4.1) * 0.105 * wetCrownMask * (0.45 + 0.55 * macroBreakup) * wetVis * wetDistFade;
             float  pebbleSpec = microGrad * pow(f1, 1.9) * (1.0 - smoothstep(35.0, 125.0, dist)) * wetCrownMask * wetVis * lerp(0.18, 1.0, daylightMask);
-            float  rippleGlint = saturate(length(rainRipVec) * 2.2) * (1.0 - smoothstep(12.0, 55.0, dist)) * puddlePatch * roadUpMask * wetVis * lerp(0.22, 1.0, daylightMask);
-            wetSkyMirrorAdd   = ClampRadianceSoft(wetSkyCol, 2.00) * (puddleSkyW + crownSheen + pebbleSpec * 0.42 + rippleGlint * 0.24) * saturate(ssrStrength * 0.65);
-            wetEnergySub      = saturate((puddleSkyW * lerp(0.38, 0.08, nativePlanar)) + crownSheen * 0.24);
+            float  rippleGlint = saturate(length(rainRipVec) * 2.6) * (1.0 - smoothstep(12.0, 55.0, dist)) * puddlePatch * roadUpMask * wetVis * lerp(0.22, 1.0, daylightMask);
+            wetSkyMirrorAdd   = ClampRadianceSoft(wetSkyCol, 2.30) * (puddleSkyW + crownSheen + pebbleSpec * 0.52 + rippleGlint * 0.34) * saturate(ssrStrength * 0.75);
+            wetEnergySub      = saturate((puddleSkyW * lerp(0.38, 0.08, nativePlanar)) + crownSheen * 0.22);
         }
 
         float  wetFresTerm      = clamp(0.036 + 0.964 * pow(f1, 3.8), 0.036, 0.92);
@@ -2644,6 +2788,12 @@ float4 PS_CompositeStage3HDR(VSOut i) : SV_Target {
         }
 
         float3 totalReflAdd = ssrColor * ssrVehWeight + analIBL * rimWeight3 + wetSkyMirrorAdd + highwaySkyGlare + sunGGXAdd;
+        // V21.4 Temporal Jitter / DLAA / Native TAA Thin-Silhouette Firefly Guard:
+        // Softly tames isolated 1px specular spikes on wire fences/streetlamps/twigs before ETS2's 62e1d817 (1/(1-r))
+        // or JRDevo's DLAA/DLSS so thin edges stay 100% calm without dimming smooth car hoods or wet roads!
+        if (s3_v20Params.z > 0.5) {
+            totalReflAdd = ClampRadianceSoft(totalReflAdd, lerp(4.2, 1.35, thinEdge));
+        }
         float  rimMax       = max(rimWeight3.r, max(rimWeight3.g, rimWeight3.b));
         float  ssrMax       = max(ssrVehWeight.r, max(ssrVehWeight.g, ssrVehWeight.b));
         float  energySub    = clamp(ssrMax * lerp(0.44, 0.60, bareMetMask) + rimMax * 0.18 + wetEnergySub + highwayEnergySub, 0.0, 0.72);
@@ -2661,14 +2811,18 @@ float4 PS_CompositeStage3HDR(VSOut i) : SV_Target {
             float  apTrans = clamp(SafeFinite1(ap.a, 1.0), 0.18, 1.0);
             float3 apScat  = ClampRadianceSoft(SafeFinite3(max(ap.rgb, 0.0), 0.0), 1.65)
                            * lerp(0.75, 1.0, cloudSunVis) * daylightMask;
-            // Subtle rain moisture veil reinforcement matching Weather 3.x overcast mountain mist (Images 5 & 8!)
-            float  isRainM = saturate((1.0 - (hasSun ? 1.0 : 0.0)) * 0.55 + rainLevel * 0.85);
-            float  rainOD  = pow(saturate((dist - 85.0) / 1350.0), 1.15) * 0.28 * isRainM * daylightMask;
-            float  rainT   = exp(-rainOD);
-            float3 rainCol = lerp(float3(0.74, 0.78, 0.83), lerp(Luma(liveSkyDome).xxx, liveSkyDome, 0.25) * 1.15, 0.55);
+            // V21.2 Weather-Adaptive Aerial Perspective Start:
+            // Sunny keeps crisp Alpine 68..170m depth; Rainy pushes out to 108..245m so 80..110m highway signs
+            // & roadside trees stay crystal clear (ZERO milky washout!) while far mountains keep full silver mist!
+            float  isRainM  = saturate((1.0 - (hasSun ? 1.0 : 0.0)) * 0.55 + rainLevel * 0.85);
+            float  rainOD   = pow(saturate((dist - 105.0) / 1350.0), 1.15) * 0.29 * isRainM * daylightMask;
+            float  rainT    = exp(-rainOD);
+            float3 rainCol  = lerp(float3(0.74, 0.78, 0.83), lerp(Luma(liveSkyDome).xxx, liveSkyDome, 0.25) * 1.15, 0.55);
             float  totTrans = apTrans * rainT;
             float3 totScat  = apScat * rainT + rainCol * (1.0 - rainT);
-            float  apBlend  = smoothstep(65.0, 165.0, dist);
+            float  apStart  = lerp(68.0, 108.0, isRainM);
+            float  apEnd    = lerp(170.0, 245.0, isRainM);
+            float  apBlend  = smoothstep(apStart, apEnd, dist);
             resultNorm = lerp(resultNorm, resultNorm * totTrans + totScat, apBlend);
         } else {
             float isRainMist = saturate((1.0 - (hasSun ? 1.0 : 0.0)) * 0.65 + rainLevel * 0.85);
@@ -2694,11 +2848,11 @@ float4 PS_CompositeStage3HDR(VSOut i) : SV_Target {
         }
     }
 
-    // 4. Volumetric Crepuscular Sun Shafts + Optical Glass Lens Halation + Atmosphere Moods
+    // 4. V21.1 Tight Solar-Cone Volumetric Sun Shafts (ZERO cabin bleed, ZERO windshield grey veil!)
     if (s3_cabinParams.y > 0.005) {
-        float airDistMask = smoothstep(1.6, 22.0, dist);
+        float airDistMask = smoothstep(8.0, 52.0, dist);
         float3 shaftMoodTint = (atmoMood == 3) ? float3(1.65, 0.25, 0.14) : float3(1.0, 1.0, 1.0);
-        resultNorm += (godRayHDR * shaftMoodTint) * (0.48 * lerp(0.25, 1.0, airDistMask) * (1.0 - cabinMask * 0.65));
+        resultNorm += (godRayHDR * shaftMoodTint) * (0.32 * airDistMask * (1.0 - cabinMask));
     }
 
     if (atmoMood == 2) {
@@ -2716,17 +2870,19 @@ float4 PS_CompositeStage3HDR(VSOut i) : SV_Target {
 
     resultNorm += opticalGlare * (1.0 - cabinMask * 0.55);
 
-    // V18 1ST-PERSON COCKPIT ANTI-BLOWOUT WINDSHIELD DYNAMIC RANGE PROTECTION!
-    // When sitting inside the dark truck cabin (cabinRatio > 0.18), ETS2's native def.adapt brightens the whole frame
-    // by +1.2..+1.8 EV, blowing out the sunny highway outside the windshield into white paper (Screenshot 3!).
-    // Gently compresses ONLY exterior pixels viewed through the windshield so the road outside stays crisp medium-grey!
+    // V21.1 1ST-PERSON WINDSHIELD COLOR PARITY & HIGHLIGHT-ONLY HEADROOM PROTECTION!
+    // Replaces old 0.78x flat dimming + 0.52 crush (which gave 1st-person view a dull grey filter vs 3rd-person!):
+    //   - Normal exterior brightness (extL <= 1.25) stays 100% 1.00x untouched + gentle +6% chroma clarity to counter windshield tint!
+    //   - Only extreme blown-out highlights (> 1.25) roll off smoothly so sunny asphalt & clouds never clip to white paper!
     float liveCabRatio = SafeFinite1(g_sceneLum.Load(int3(7, 0, 0)).x, 0.0);
     float inCockpitExt = smoothstep(0.18, 0.45, liveCabRatio) * (1.0 - cabinMask) * daylightMask;
     if (inCockpitExt > 0.01) {
-        float extL      = max(Luma(resultNorm), 1e-5);
-        float compExtL  = extL / (1.0 + max(extL - 0.52, 0.0) * 0.46);
-        float extScale  = lerp(1.0, 0.78 * (compExtL / extL), inCockpitExt);
-        resultNorm *= extScale;
+        float extL     = max(Luma(resultNorm), 1e-5);
+        float compExtL = (extL > 1.25) ? (1.25 + (extL - 1.25) / (1.0 + (extL - 1.25) * 0.42)) : extL;
+        float extScale = lerp(1.0, compExtL / extL, inCockpitExt);
+        resultNorm    *= extScale;
+        float postL    = Luma(resultNorm);
+        resultNorm     = max(lerp(postL.xxx, resultNorm, lerp(1.0, 1.06, inCockpitExt)), 0.0);
     }
 
     float3 finalHDR = SafeFinite3(max(resultNorm * invNormScale, 0.0), origHDRRaw);

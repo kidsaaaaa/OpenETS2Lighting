@@ -95,9 +95,9 @@ uint HilbertIndex(uint posX, uint posY) {
     return index;
 }
 
-float2 SpatioTemporalNoiseXeGTAO(uint2 px, uint frameIdx) {
+float2 SpatioTemporalNoiseXeGTAO(uint2 px) {
+    // V22.4: Deterministic spatial 64x64 Hilbert blue-noise (ZERO 60Hz temporal flicker on un-accumulated m_bentNormal!)
     uint idx = HilbertIndex(px.x & 63u, px.y & 63u);
-    idx += 288u * (frameIdx & 63u);
     return float2(frac(0.5 + float(idx) * 0.75487766624669276005),
                   frac(0.5 + float(idx) * 0.56984029099805326591));
 }
@@ -145,13 +145,20 @@ void CS_XeGTAO_VBGI_Main(uint3 dtid : SV_DispatchThreadID) {
     float worldRadius = isCabin ? 0.65 : clamp(v_params.x, 6.0, 26.0);
     float thickness   = isCabin ? max(v_flags.x, 0.08) : clamp(dist * 0.065, 0.45, max(v_flags.y, 1.45));
 
-    // Convert world radius -> screen UV radius using exact ETS2 frustum projection scale
+    // V21.4 Exact Frustum-Anisotropic UV Radius (100% circular in 3D view-space at 50%/75%/100%/200%/400% scaling!)
+    // ETS2 200% scaling (2560x3200) doubles vertical height only (2:1 non-square pixels); pxPerUnit comes directly
+    // from ETS2's projection frustum and naturally accounts for both monitor aspect & asymmetric scaling!
     float2 gbufScale = ets_cb0[1].xy / max(ets_cb0[1].zw, 1e-5);
     float2 uvScale   = abs(ets_cb0[0].zw * ets_cb0[3].zw);
     float2 pxPerUnit = (gbufScale * v_fullSize.zw) / max(uvScale, 1e-5);
-    float  maxUVRad  = clamp((worldRadius / max(dist, 0.35)) * max(pxPerUnit.x, pxPerUnit.y), isCabin ? 0.025 : 0.045, isCabin ? 0.16 : 0.36);
+    float2 rawUVRad  = (worldRadius / max(dist, 0.35)) * pxPerUnit;
+    float  uvMinR    = isCabin ? 0.025 : 0.045;
+    float  uvMaxR    = isCabin ? 0.160 : 0.360;
+    float  domRad    = max(rawUVRad.x, rawUVRad.y);
+    float  radScale  = (domRad > 1e-5) ? (clamp(domRad, uvMinR, uvMaxR) / domRad) : 1.0;
+    float2 uvRad2    = rawUVRad * radScale;
 
-    float2 noise = SpatioTemporalNoiseXeGTAO(dtid.xy, (uint)v_params.z);
+    float2 noise = SpatioTemporalNoiseXeGTAO(dtid.xy);
     float  multiGain = (v_params.w > 0.5) ? clamp(v_params.y, 0.0, 1.35) : 0.0;
 
     const int SLICES = 3;
@@ -166,7 +173,8 @@ void CS_XeGTAO_VBGI_Main(uint3 dtid : SV_DispatchThreadID) {
     for (int sl = 0; sl < SLICES; ++sl) {
         float phi = ((float(sl) + noise.x) / float(SLICES)) * PI;
         float2 omega = float2(cos(phi), sin(phi));
-        float2 stepUVDir = float2(omega.x, -omega.y) * float2(v_halfSize.y * v_halfSize.z, 1.0); // aspect-corrected
+        float2 sliceUVSpan = float2(omega.x, -omega.y) * uvRad2;
+        float2 minStepUV   = float2(omega.x, -omega.y) * (v_halfSize.zw * 1.4);
 
         // Construct slice plane tangent & projected normal (Jimenez 2016 / XeGTAO / Therrien 2023)
         float3 dirVec       = float3(omega.x, omega.y, 0.0);
@@ -189,8 +197,7 @@ void CS_XeGTAO_VBGI_Main(uint3 dtid : SV_DispatchThreadID) {
             [unroll]
             for (int st = 0; st < STEPS; ++st) {
                 float tFrac = (float(st) + 0.35 + 0.65 * noise.y) / float(STEPS);
-                float uvOff = maxUVRad * (tFrac * tFrac) + max(v_halfSize.z, v_halfSize.w) * 1.4;
-                float2 sUV  = uv + stepUVDir * (sideSign * uvOff);
+                float2 sUV  = uv + (sliceUVSpan * (tFrac * tFrac) + minStepUV) * sideSign;
 
                 if (any(sUV < 0.002) || any(sUV > 0.998)) break;
 
@@ -224,6 +231,7 @@ void CS_XeGTAO_VBGI_Main(uint3 dtid : SV_DispatchThreadID) {
                 // Map [-pi/2, +pi/2] relative to projected normal into [0..1] across 32 angular sectors
                 float lo = saturate((min(d0, d1) + PI * 0.5) / PI);
                 float hi = saturate((max(d0, d1) + PI * 0.5) / PI);
+                if (hi <= lo + 1e-5) continue; // V22.4: prevent off-by-one bit-31 set when both clamp to 1.0!
 
                 uint startBit = (uint)clamp(floor(lo * 32.0), 0.0, 31.0);
                 uint endBit   = (uint)clamp(ceil(hi  * 32.0), 0.0, 32.0);

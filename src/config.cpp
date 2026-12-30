@@ -34,7 +34,7 @@ void LightingConfig::ResetStage2Defaults() {
     s3FogClear          = 0.42f;
     s3SunScatter        = 0.78f;
     s3CabinLight        = 1.15f;
-    s3GodRays           = 0.82f;
+    s3GodRays           = 0.68f;
     s3Auto24h           = true;
     s3NightBounce       = 1.55f;
     s3ContactShadows    = 1.08f;
@@ -55,9 +55,11 @@ void LightingConfig::ResetStage2Defaults() {
     p2RoadMicroNormal        = 1.00f;
     p2FoliageVolume          = 1.00f;
     p2WaterGlassQuality      = 1.00f;
-    enableHardwareDXR   = false;
-    dxrShadowSoftness   = 1.05f;
-    dxrReflMaxDist      = 180.0f;
+    // V22.4: Keep legacy non-HDR Stage-1 switches disabled, and DO NOT overwrite user's AA/DLSS/PerfTier!
+    enableIBL                = false;
+    enableGTAO               = false;
+    enableTAA                = false;
+    enableFXAA               = false;
 }
 
 void LightingConfig::ApplyPreset(PresetMode preset) {
@@ -201,27 +203,11 @@ bool LightingConfig::LoadFromFile(const std::wstring& path) {
             else if (k == "cameraNear") cameraNear = std::stof(v);
             else if (k == "cameraFar") cameraFar = std::stof(v);
             else if (k == "cameraFovY") cameraFovY = std::stof(v);
-            else if (k == "enableIBL") enableIBL = parseBool(v);
-            else if (k == "iblDiffuseStrength") iblDiffuseStrength = std::stof(v);
-            else if (k == "iblSpecularStrength") iblSpecularStrength = std::stof(v);
-            else if (k == "skySunElevation") skySunElevation = std::stof(v);
-            else if (k == "skySunAzimuth") skySunAzimuth = std::stof(v);
-            else if (k == "skyTurbidity") skyTurbidity = std::stof(v);
-            else if (k == "sunLightBoost") sunLightBoost = std::stof(v);
-            else if (k == "shadowLift") shadowLift = std::stof(v);
-            else if (k == "wetnessBoost") wetnessBoost = std::stof(v);
-            else if (k == "aerialFogStrength") aerialFogStrength = std::stof(v);
-            else if (k == "aerialFogStart") aerialFogStart = std::stof(v);
-            else if (k == "aerialFogDensity") aerialFogDensity = std::stof(v);
-            else if (k == "customSkyHdrPath") customSkyHdrPath = v;
-            else if (k == "enableGTAO") enableGTAO = parseBool(v);
-            else if (k == "aoExteriorRadius") aoExteriorRadius = std::stof(v);
-            else if (k == "aoExteriorIntensity") aoExteriorIntensity = std::stof(v);
-            else if (k == "aoCabinDistance") aoCabinDistance = std::stof(v);
-            else if (k == "aoCabinRadius") aoCabinRadius = std::stof(v);
-            else if (k == "aoCabinIntensity") aoCabinIntensity = std::stof(v);
-            else if (k == "aoTemporalBlend") aoTemporalBlend = std::stof(v);
-            else if (k == "aoSamples") aoSamples = std::stoi(v);
+            // V22.4: Removed legacy backbuffer IBL/GTAO/post-TAA/FXAA; always keep disabled even on old INI files!
+            else if (k == "enableIBL") enableIBL = false;
+            else if (k == "enableGTAO") enableGTAO = false;
+            else if (k == "enableTAA") enableTAA = false;
+            else if (k == "enableFXAA") enableFXAA = false;
             else if (k == "enableHDRTonemap") enableHDRTonemap = parseBool(v);
             else if (k == "enableAutoExposure") enableAutoExposure = parseBool(v);
             else if (k == "exposureBias") exposureBias = std::stof(v);
@@ -233,16 +219,11 @@ bool LightingConfig::LoadFromFile(const std::wstring& path) {
             else if (k == "bloomKnee") bloomKnee = std::stof(v);
             else if (k == "bloomIntensity") bloomIntensity = std::stof(v);
             else if (k == "bloomRadius") bloomRadius = std::stof(v);
-            else if (k == "tonemapMode") tonemapMode = (TonemapMode)std::stoi(v);
+            else if (k == "tonemapMode") tonemapMode = (TonemapMode)std::max(0, std::min(3, std::stoi(v)));
             else if (k == "contrast") contrast = std::stof(v);
             else if (k == "saturation") saturation = std::stof(v);
             else if (k == "temperature") temperature = std::stof(v);
             else if (k == "tint") tint = std::stof(v);
-            else if (k == "enableTAA") enableTAA = parseBool(v);
-            else if (k == "taaFeedback") taaFeedback = std::stof(v);
-            else if (k == "taaVarianceClamp") taaVarianceClamp = std::stof(v);
-            else if (k == "enableFXAA") enableFXAA = parseBool(v);
-            else if (k == "fxaaQuality") fxaaQuality = std::stof(v);
             else if (k == "enableCAS") enableCAS = parseBool(v);
             else if (k == "casSharpness") casSharpness = std::stof(v);
             else if (k == "injectBeforePSHash") injectBeforePSHash = v;
@@ -293,6 +274,12 @@ bool LightingConfig::LoadFromFile(const std::wstring& path) {
             else if (k == "p2RoadMicroNormal") p2RoadMicroNormal = std::stof(v);
             else if (k == "p2FoliageVolume") p2FoliageVolume = std::stof(v);
             else if (k == "p2WaterGlassQuality") p2WaterGlassQuality = std::stof(v);
+            else if (k == "dlssMode") dlssMode = std::max(0, std::min(3, std::stoi(v)));
+            else if (k == "dlssPreset") dlssPreset = std::max(0, std::min(4, std::stoi(v)));
+            else if (k == "dlssSharpness") dlssSharpness = std::max(0.0f, std::min(1.0f, std::stof(v)));
+            else if (k == "dlssReactiveBias") dlssReactiveBias = std::max(0.0f, std::min(1.0f, std::stof(v)));
+            else if (k == "taaStability") taaStability = std::max(0.50f, std::min(0.95f, std::stof(v)));
+            else if (k == "s3PerfTier") s3PerfTier = std::max(0, std::min(2, std::stoi(v)));
             else if (k == "enableHardwareDXR") enableHardwareDXR = parseBool(v);
             else if (k == "dxrShadowSoftness") dxrShadowSoftness = std::stof(v);
             else if (k == "dxrReflMaxDist") dxrReflMaxDist = std::stof(v);
@@ -310,35 +297,6 @@ bool LightingConfig::SaveToFile(const std::wstring& path) const {
     fprintf(fp, "inputIsSRGB=%d\n", inputIsSRGB ? 1 : 0);
     fprintf(fp, "toggleMenuKey=%d\n", toggleMenuKey);
     fprintf(fp, "reversedZ=%d\n", reversedZ ? 1 : 0);
-    fprintf(fp, "depthPassOverride=%d\n", depthPassOverride);
-    fprintf(fp, "cameraNear=%.4f\n", cameraNear);
-    fprintf(fp, "cameraFar=%.4f\n", cameraFar);
-    fprintf(fp, "cameraFovY=%.2f\n", cameraFovY);
-
-    fprintf(fp, "\n[PBR_IBL]\n");
-    fprintf(fp, "enableIBL=%d\n", enableIBL ? 1 : 0);
-    fprintf(fp, "iblDiffuseStrength=%.4f\n", iblDiffuseStrength);
-    fprintf(fp, "iblSpecularStrength=%.4f\n", iblSpecularStrength);
-    fprintf(fp, "skySunElevation=%.2f\n", skySunElevation);
-    fprintf(fp, "skySunAzimuth=%.2f\n", skySunAzimuth);
-    fprintf(fp, "skyTurbidity=%.3f\n", skyTurbidity);
-    fprintf(fp, "sunLightBoost=%.4f\n", sunLightBoost);
-    fprintf(fp, "shadowLift=%.4f\n", shadowLift);
-    fprintf(fp, "wetnessBoost=%.4f\n", wetnessBoost);
-    fprintf(fp, "aerialFogStrength=%.4f\n", aerialFogStrength);
-    fprintf(fp, "aerialFogStart=%.2f\n", aerialFogStart);
-    fprintf(fp, "aerialFogDensity=%.6f\n", aerialFogDensity);
-    fprintf(fp, "customSkyHdrPath=%s\n", customSkyHdrPath.c_str());
-
-    fprintf(fp, "\n[GTAO]\n");
-    fprintf(fp, "enableGTAO=%d\n", enableGTAO ? 1 : 0);
-    fprintf(fp, "aoExteriorRadius=%.4f\n", aoExteriorRadius);
-    fprintf(fp, "aoExteriorIntensity=%.4f\n", aoExteriorIntensity);
-    fprintf(fp, "aoCabinDistance=%.4f\n", aoCabinDistance);
-    fprintf(fp, "aoCabinRadius=%.4f\n", aoCabinRadius);
-    fprintf(fp, "aoCabinIntensity=%.4f\n", aoCabinIntensity);
-    fprintf(fp, "aoTemporalBlend=%.4f\n", aoTemporalBlend);
-    fprintf(fp, "aoSamples=%d\n", aoSamples);
 
     fprintf(fp, "\n[HDR_Tonemap]\n");
     fprintf(fp, "enableHDRTonemap=%d\n", enableHDRTonemap ? 1 : 0);
@@ -357,13 +315,6 @@ bool LightingConfig::SaveToFile(const std::wstring& path) const {
     fprintf(fp, "saturation=%.4f\n", saturation);
     fprintf(fp, "temperature=%.4f\n", temperature);
     fprintf(fp, "tint=%.4f\n", tint);
-
-    fprintf(fp, "\n[AA_CAS]\n");
-    fprintf(fp, "enableTAA=%d\n", enableTAA ? 1 : 0);
-    fprintf(fp, "taaFeedback=%.4f\n", taaFeedback);
-    fprintf(fp, "taaVarianceClamp=%.4f\n", taaVarianceClamp);
-    fprintf(fp, "enableFXAA=%d\n", enableFXAA ? 1 : 0);
-    fprintf(fp, "fxaaQuality=%.4f\n", fxaaQuality);
     fprintf(fp, "enableCAS=%d\n", enableCAS ? 1 : 0);
     fprintf(fp, "casSharpness=%.4f\n", casSharpness);
 
@@ -420,6 +371,14 @@ bool LightingConfig::SaveToFile(const std::wstring& path) const {
     fprintf(fp, "p2RoadMicroNormal=%.3f\n", p2RoadMicroNormal);
     fprintf(fp, "p2FoliageVolume=%.3f\n", p2FoliageVolume);
     fprintf(fp, "p2WaterGlassQuality=%.3f\n", p2WaterGlassQuality);
+
+    fprintf(fp, "\n[V22_DLSS_Performance]\n");
+    fprintf(fp, "dlssMode=%d\n", dlssMode);
+    fprintf(fp, "dlssPreset=%d\n", dlssPreset);
+    fprintf(fp, "dlssSharpness=%.3f\n", dlssSharpness);
+    fprintf(fp, "dlssReactiveBias=%.3f\n", dlssReactiveBias);
+    fprintf(fp, "taaStability=%.3f\n", taaStability);
+    fprintf(fp, "s3PerfTier=%d\n", s3PerfTier);
 
     fprintf(fp, "\n[Stage4_Hardware_DXR]\n");
     fprintf(fp, "enableHardwareDXR=%d\n", enableHardwareDXR ? 1 : 0);

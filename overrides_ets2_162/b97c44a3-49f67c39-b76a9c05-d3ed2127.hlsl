@@ -9,8 +9,8 @@ cbuffer CB0 : register(b0) {
 };
 
 cbuffer OLStage2 : register(b13) {
-    float4 ol_p0; // x=enable
-    float4 ol_p1; // x=sunKey, y=shadowDepth, z=ambFill, w=rainWet
+    float4 ol_p0; // x=sunKeyBoost, y=ambientFill, z=skyIBLStrength, w=albedoDepth
+    float4 ol_p1; // x=contactAO, y=specIBL, z=clearcoat, w=wetRoadDarken
     float4 ol_p2;
     float4 ol_p3;
     float4 ol_p4;
@@ -54,8 +54,8 @@ float4 main(PSIn i) : SV_Target0 {
     float decalW = hasOL ? saturate(ol_p7.w) : 0.0;
     float rain   = hasOL ? saturate(ol_p6.y) : 0.0;
 
-    // Stage-2 ambient harmony so road decals never pop brighter/darker than adjacent tarmac
-    float  ambScale = lerp(1.0, clamp(ol_p1.z, 0.72, 1.32), decalW * 0.65);
+    // Stage-2 ambient harmony (ol_p0.y = s2AmbientFill!) so road decals blend seamlessly with adjacent tarmac
+    float  ambScale = lerp(1.0, clamp(ol_p0.y, 0.45, 1.25), decalW * 0.65);
     float3 totalDiff = cb0[6].xyz * (cb0[0].w * ambScale) + lightDiff;
 
     float3 vcol2   = i.color0.xyz * 2.0;

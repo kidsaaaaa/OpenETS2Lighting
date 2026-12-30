@@ -52,9 +52,14 @@ PSOut main(PSIn i) {
     float glassW = hasOL ? saturate(ol_p7.w) : 0.0;
     float glassG = hasOL ? clamp(ol_p7.w, 0.0, 2.0) : 0.0;
 
-    // Exact f8ac351d.asm direct sun + ambient + specular math (lines 37..68)
     float  vpLen2     = dot(i.viewP, i.viewP);
     float  invLenSafe = rsqrt(max(vpLen2, 1e-6));
+    float  invLen     = rsqrt(max(vpLen2, 1e-8));
+    float  dist       = 1.0 / invLen;
+    // V21.1 Interior Windshield Clarity Mask (dist < 2.8m = driver viewing OUT through front/side cabin glass!)
+    // Eliminates milky reflection/dust film from inside the cabin while keeping exterior truck/building glass vivid!
+    float  interiorGlassMask = 1.0 - smoothstep(1.6, 2.8, dist);
+
     float3 H          = normalize(-i.viewP * invLenSafe - cb0[1].xyz);
     float  NdotH      = saturate(dot(N, H));
     float  NdotL      = saturate(dot(N, -cb0[1].xyz));
@@ -68,12 +73,11 @@ PSOut main(PSIn i) {
     float  glassAlpha     = i.color0.w * cb0[8].w;
     float3 glassTint      = (i.color0.xyz * cb0[8].xyz) * 2.0;
     float3 glassTransTint = glassTint * glassTint;
-    float3 col            = diffLight * ((glassTint * cb0[4].xyz) * glassAlpha) + specRGB;
+    float  intHazeCalm    = lerp(1.0, 0.45, interiorGlassMask * glassW);
+    float3 col            = diffLight * ((glassTint * cb0[4].xyz) * glassAlpha * intHazeCalm) + specRGB;
 
     // Exact reflection vector & Prism3D horizon y-boost (lines 69..92)
     float  yBoost    = saturate(vpLen2 * 0.000011 - 0.000011) * 20.0 + 1.0;
-    float  invLen    = rsqrt(max(vpLen2, 1e-8));
-    float  dist      = 1.0 / invLen;
     float3 viewR     = i.viewP - 2.0 * dot(N, i.viewP) * N;
     float3 worldR;
     worldR.x = dot(cb0[9].xyz, viewR);
@@ -89,11 +93,13 @@ PSOut main(PSIn i) {
     float  aaMip      = lerp(0.08, 3.00, curvVar);
     float3 envAA      = t7.SampleLevel(s1, worldR, aaMip).rgb * cb0[15].x;
 
-    // Crisp automotive laminated glass Fresnel: crystal clear looking straight through, sharp grazing reflection
+    // Crisp automotive laminated glass Fresnel:
+    //   - Exterior glass (>3.2m): rich laminated Fresnel (F0 >= 0.04) + Curvature Specular AA
+    //   - Interior windshield (<2.8m): NEVER force F0 to 0.04; calm anti-reflective glass coating so outside colors stay vibrant!
     float  edgeAtten  = lerp(1.0, 0.48, curvVar);
-    float  physF0     = max(cb0[14].z, 0.04);
+    float  physF0     = lerp(max(cb0[14].z, 0.04), cb0[14].z, interiorGlassMask);
     float  physFres   = saturate(lerp(physF0, 1.0, f5)) * saturate(cb0[0].w) * edgeAtten;
-    float  grazBoost  = lerp(0.92, 1.18 + 0.14 * glassG, f5);
+    float  grazBoost  = lerp(lerp(0.92, 1.18 + 0.14 * glassG, f5), 0.42, interiorGlassMask);
     float3 finalEnv   = lerp(envVanilla * vanFres, envAA * (physFres * grazBoost), glassW);
     col += finalEnv;
 
@@ -108,7 +114,9 @@ PSOut main(PSIn i) {
 
     float  invGlassAlpha = 1.0 - glassAlpha;
     float3 oneMinusTrans = 1.0 - glassTransTint * invGlassAlpha;
-    float3 transDelta    = glassTransTint * invGlassAlpha - 1.0;
+    float3 rawTransDelta = glassTransTint * invGlassAlpha - 1.0;
+    // Gently lift interior windshield clarity so looking through cabin glass matches 3rd-person vividness!
+    float3 transDelta    = lerp(rawTransDelta, rawTransDelta * 0.62, interiorGlassMask * glassW);
 
     float3 premul        = col * fogTrans + fogInscatter * oneMinusTrans;
     float  nearFade      = saturate(i.viewP.z * -6.660156 - 1.332031);

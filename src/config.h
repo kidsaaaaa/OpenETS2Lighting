@@ -34,8 +34,8 @@ struct LightingConfig {
     float cameraFovY = 65.0f;
     int debugView = 0; // 0=Final, 1=Depth, 2=Normals, 3=AO, 4=IBL Specular/Diffuse, 5=Bloom
 
-    // 1. PBR + HDR Sky IBL Relighting (calibrated for already-lit ETS2/ATS backbuffer — zero distant glow)
-    bool enableIBL = true;
+    // 1. Legacy Stage-1 backbuffer IBL/GTAO removed in V22.4 (always false; only Stage-1 HDR/Bloom retained!)
+    bool enableIBL = false;
     float iblDiffuseStrength = 0.20f;
     float iblSpecularStrength = 0.24f;
     float skySunElevation = 28.0f;   // degrees
@@ -49,8 +49,8 @@ struct LightingConfig {
     float aerialFogDensity = 0.0012f;
     std::string customSkyHdrPath = ""; // Optional equirectangular .hdr inside open_lighting/sky
 
-    // 2. Dual-Zone GTAO (Cabin Near-Field + Exterior Far-Field)
-    bool enableGTAO = true;
+    // 2. Legacy Stage-1 backbuffer GTAO removed in V22.4 (always false; Stage-3 XeGTAO+VBGI handles AO in Linear HDR!)
+    bool enableGTAO = false;
     float aoExteriorRadius = 1.45f;
     float aoExteriorIntensity = 1.05f;
     float aoCabinDistance = 3.2f;    // View-space Z threshold for truck interior
@@ -59,15 +59,15 @@ struct LightingConfig {
     float aoTemporalBlend = 0.0f;    // Spatial-only by default (zero ghosting during camera/truck motion!)
     int aoSamples = 6;               // Horizon slice steps per direction
 
-    // 3. HDR Auto-Exposure, Bloom & Tonemapping
-    bool enableHDRTonemap = true;
+    // 3. Optional Post-Process HDR Auto-Exposure, Bloom & Filmic Grading (Stage-1 HDR — Off by default, 0 MB VRAM when off!)
+    bool enableHDRTonemap = false;
     bool enableAutoExposure = false; // Off by default (ETS2 already runs native def.adapt eye adaptation)
     float exposureBias = 0.0f;
     float autoExposureMin = 0.85f;
     float autoExposureMax = 1.20f;
     float autoExposureSpeed = 1.5f;
 
-    bool enableBloom = true;
+    bool enableBloom = false;
     float bloomThreshold = 1.25f;
     float bloomKnee = 0.20f;
     float bloomIntensity = 0.18f;
@@ -79,11 +79,11 @@ struct LightingConfig {
     float temperature = 0.01f;       // -1 cool, +1 warm
     float tint = 0.0f;               // -1 green, +1 magenta
 
-    // 4. Temporal AA + FXAA + FidelityFX CAS Sharpening
-    bool enableTAA = true;
+    // 4. Legacy post-process TAA/FXAA removed in V22.4 (superseded by V22 DLAA/DLSS 4 + 6-DOF TAA/TAAU + RCAS!)
+    bool enableTAA = false;
     float taaFeedback = 0.82f;
     float taaVarianceClamp = 1.15f;
-    bool enableFXAA = true;
+    bool enableFXAA = false;
     float fxaaQuality = 0.75f;
     bool enableCAS = false;
     float casSharpness = 0.45f;
@@ -122,7 +122,7 @@ struct LightingConfig {
     float s3FogClear          = 0.42f;  // Airy silver-blue European optical air & rainy mountain mist (0.20 .. 1.00)
     float s3SunScatter        = 0.78f;  // Restrained physical solar Mie scatter (0.00 .. 1.50)
     float s3CabinLight        = 1.15f;  // Automotive satin-grain leather wrap & chrome cockpit sculpting (0.00 .. 2.00)
-    float s3GodRays           = 0.82f;  // Real-time volumetric crepuscular sun shafts through trees/bridges (0.00 .. 2.00)
+    float s3GodRays           = 0.68f;  // Tight solar-cone crepuscular sun shafts (0.00 .. 2.00; zero cabin bleed!)
     bool  s3Auto24h           = true;   // 24-hour automatic sun-elevation & twilight lighting curve
     float s3NightBounce       = 1.55f;  // Real-time night headlight/taillight/neon colored SSPT bounce (0.00 .. 2.50)
     float s3ContactShadows    = 1.08f;  // 10-step micro-contact soft-penumbra tire & under-truck contact shadows (0.00 .. 1.50)
@@ -147,6 +147,15 @@ struct LightingConfig {
     float p2RoadMicroNormal        = 1.00f; // Road micro-normals + G-Buffer Earth-locked raindrop splash ripples + wet gloss (0.00 .. 2.00)
     float p2FoliageVolume          = 1.00f; // eut2.leaves* 3D canopy normal softening + backlit translucency + Toksvig leaf AA (0.00 .. 2.00)
     float p2WaterGlassQuality      = 1.00f; // European water Schlick Fresnel, automotive glass AA & wet-cohesive road decals (0.00 .. 2.00)
+
+    // V22.0 Integrated Single-DLL NVIDIA DLAA / DLSS 4 + Stage-3 Performance Tiers
+    // Built on JRDevo's DlaaProcessor (PolyForm Noncommercial 1.0.0 — Copyright (c) 2026 JRDevo) + MinGW NGX Loader
+    int   dlssMode         = 2;     // 0=Off, 1=DLAA, 2=DLSS, 3=Built-in 6-DOF TAA / TAAU (All GPUs, ~0.4ms!)
+    int   dlssPreset       = 3;     // 0=Default, 1=K (DLSS 4 Transformer), 2=J, 3=E (CNN 2x Faster FPS Default!), 4=M
+    float dlssSharpness    = 0.35f; // AMD FidelityFX RCAS anti-ringing sharpening strength (0.00 .. 1.00)
+    float dlssReactiveBias = 0.75f; // Moving-vehicle / disocclusion reactive mask strength (0.00 .. 1.00)
+    float taaStability     = 0.88f; // Built-in 6-DOF TAA/TAAU temporal stability (0.50=crispest .. 0.95=calmest wires)
+    int   s3PerfTier       = 1;     // Stage-3 GI/SSR Perf Tier: 0=Ultra (V21.4 full), 1=Balanced (Recommended), 2=Esports Max FPS
 
     // 7. Legacy Experimental Hardware DXR Interop (Disabled by default in V14 Pure DX11 ReSTIR SSPT + SVGF!)
     bool  enableHardwareDXR   = false;  // Keep false for rock-solid pure DX11 stability & max FPS

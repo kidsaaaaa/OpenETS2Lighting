@@ -1,8 +1,8 @@
 #pragma once
 #include "config.h"
 #include "shader_tracker.h"
-#include "depth_capture.h"
 #include "stage3_gi.h"
+#include "dlss_engine.h"
 #include "dxr_engine.h"
 #include "render_pipeline.h"
 #include <d3d11.h>
@@ -20,14 +20,16 @@ public:
 
     void ToggleVisible();
     bool IsVisible() const { return m_visible.load(); }
+    void SetJRDevoCoop(bool active) { m_jrdevoCoop.store(active); }
+    bool IsJRDevoCoop() const { return m_jrdevoCoop.load(); }
 
     void Render(ID3D11Device* device,
                 ID3D11DeviceContext* ctx,
                 ID3D11RenderTargetView* backbufferRTV,
                 LightingConfig& cfg,
                 ShaderTracker& tracker,
-                DepthCapture& depthCap,
                 Stage3GI& stage3,
+                DlssEngine& dlss,
                 DxrEngine& dxr,
                 RenderPipeline& pipeline,
                 float fps);
@@ -58,6 +60,7 @@ private:
     bool m_initialized = false;
     bool m_inputHooksInstalled = false;
     std::atomic<bool> m_visible{ false };
+    std::atomic<bool> m_jrdevoCoop{ false };
     std::atomic<bool> m_needResetOnOpen{ true };
     std::atomic<int> m_pendingCursorApply{ 0 }; // 0=none, 1=unlock cursor, -1=restore cursor
 
@@ -72,8 +75,8 @@ private:
     std::vector<QueuedInputMsg> m_queuedMsgs;
 
     int m_selectedPreset = 0;
-    char m_hdrPathBuf[260] = {};
     char m_injectHashBuf[64] = {};
+    bool m_injectHashSynced = false;
     std::string m_statusToast;
 
     static OverlayUI* s_instance;

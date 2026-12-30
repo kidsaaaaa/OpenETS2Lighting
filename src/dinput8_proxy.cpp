@@ -34,6 +34,8 @@ PFN_LoadLibraryW oLoadLibraryW = nullptr;
 
 thread_local bool g_inRedirect = false;
 
+HMODULE WINAPI hkLoadLibraryW(LPCWSTR lpLibFileName);
+
 std::wstring ToLower(std::wstring s) {
     std::transform(s.begin(), s.end(), s.begin(), [](wchar_t c) { return (wchar_t)std::towlower(c); });
     return s;
@@ -57,6 +59,19 @@ void EnsureRealDinput8Loaded() {
     pDllRegisterServer = (PFN_DllRegisterServer)GetProcAddress(g_realDinput8, "DllRegisterServer");
     pDllUnregisterServer = (PFN_DllUnregisterServer)GetProcAddress(g_realDinput8, "DllUnregisterServer");
     pGetdfDIJoystick = (PFN_GetdfDIJoystick)GetProcAddress(g_realDinput8, "GetdfDIJoystick");
+
+    // V22.4: Install LoadLibraryW hook OUTSIDE DllMain (never under Windows Loader Lock!)
+    static bool s_hookInstalled = false;
+    if (!s_hookInstalled && MH_Initialize() == MH_OK) {
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        if (k32) {
+            void* fn = (void*)GetProcAddress(k32, "LoadLibraryW");
+            if (fn && MH_CreateHook(fn, (void*)&hkLoadLibraryW, (void**)&oLoadLibraryW) == MH_OK) {
+                MH_EnableHook(fn);
+                s_hookInstalled = true;
+            }
+        }
+    }
 }
 
 HMODULE WINAPI hkLoadLibraryW(LPCWSTR lpLibFileName) {
@@ -112,6 +127,10 @@ const void* WINAPI Proxy_GetdfDIJoystick() {
     return pGetdfDIJoystick ? pGetdfDIJoystick() : nullptr;
 }
 
+DWORD WINAPI Proxy_OpenETS2_BootstrapMarker() {
+    return 0x4F455453u; // 'OETS' — lets dxgi.dll distinguish our own optional bootstrapper from JRDevo dinput8.dll
+}
+
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     (void)lpvReserved;
     if (fdwReason == DLL_PROCESS_ATTACH) {
@@ -122,16 +141,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
         size_t pos = s.find_last_of(L"\\/");
         g_dllDir = (pos != std::wstring::npos) ? s.substr(0, pos) : L".";
         g_localDxgiPath = g_dllDir + L"\\dxgi.dll";
-
-        if (MH_Initialize() == MH_OK) {
-            HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
-            if (k32) {
-                void* fn = (void*)GetProcAddress(k32, "LoadLibraryW");
-                if (fn && MH_CreateHook(fn, (void*)&hkLoadLibraryW, (void**)&oLoadLibraryW) == MH_OK) {
-                    MH_EnableHook(fn);
-                }
-            }
-        }
+        // V22.4: Never call MinHook (SuspendThread) under Loader Lock in DllMain!
     } else if (fdwReason == DLL_PROCESS_DETACH) {
         // CRITICAL: Never call MinHook or FreeLibrary during process termination (lpvReserved != nullptr)
         // under the Windows Loader Lock — otherwise eurotrucks2.exe deadlocks on exit!

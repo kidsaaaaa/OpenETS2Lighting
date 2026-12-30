@@ -46,13 +46,27 @@ if ((Test-Path $DxcExe) -and (Test-Path $DxrHlsl)) {
 }
 
 # Copy HLSL shaders and Stage-2 ETS2 1.62 native engine overrides to build\open_lighting\
+Remove-Item -Force -ErrorAction SilentlyContinue "$BuildDir\open_lighting\shaders\*.hlsl"
 Copy-Item -Force "$Root\shaders\*.hlsl" "$BuildDir\open_lighting\shaders\"
 if (Test-Path "$Root\overrides_ets2_162") {
+    Remove-Item -Force -ErrorAction SilentlyContinue "$BuildDir\open_lighting\overrides\*.hlsl"
     Copy-Item -Force "$Root\overrides_ets2_162\*.hlsl" "$BuildDir\open_lighting\overrides\"
 }
 
+# Auto-detect official NVIDIA DLSS/NGX SDK headers (excluded from Git per NVIDIA RTX SDK License!)
+$NgxIncDir = Join-Path $Root "third_party\ngx_sdk\include"
+$HasNgxSdk = Test-Path (Join-Path $NgxIncDir "nvsdk_ngx.h")
+if ($HasNgxSdk) {
+    Write-Host "[DLSS] Found NVIDIA NGX SDK headers -> building with NVIDIA DLAA/DLSS 4 + Self-Developed 6-DOF TAA/TAAU"
+} else {
+    Write-Host "[INFO] NVIDIA NGX SDK headers not found in third_party\ngx_sdk\include -> building with Self-Developed 6-DOF TAA/TAAU (clone https://github.com/NVIDIA/DLSS include/ to enable DLSS 4)"
+}
+
 $CFlags = @("-O2", "-DNDEBUG", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-target", "x86_64-w64-mingw32")
-$CXXFlags = $CFlags + @("-std=c++17", "-finput-charset=UTF-8", "-fexec-charset=UTF-8", "-I$Root\src", "-I$Root\third_party\minhook\include", "-I$Root\third_party\imgui", "-I$Root\third_party\imgui\backends")
+$CXXFlags = $CFlags + @("-std=c++17", "-finput-charset=UTF-8", "-fexec-charset=UTF-8", "-I$Root\src", "-I$Root\third_party\minhook\include", "-I$Root\third_party\imgui", "-I$Root\third_party\imgui\backends", "-I$Root\third_party\jrdevo_dlaa")
+if ($HasNgxSdk) {
+    $CXXFlags += @("-DWITH_DLAA=1", "-I$NgxIncDir")
+}
 
 $CSources = @(
     "$Root\third_party\minhook\src\buffer.c",
@@ -68,18 +82,21 @@ $CXXSources = @(
     "$Root\third_party\imgui\imgui_widgets.cpp",
     "$Root\third_party\imgui\backends\imgui_impl_win32.cpp",
     "$Root\third_party\imgui\backends\imgui_impl_dx11.cpp",
+    "$Root\third_party\jrdevo_dlaa\dlaa.cpp",
     "$Root\src\logger.cpp",
     "$Root\src\config.cpp",
     "$Root\src\shader_tracker.cpp",
-    "$Root\src\depth_capture.cpp",
-    "$Root\src\ibl_generator.cpp",
     "$Root\src\stage3_gi.cpp",
+    "$Root\src\dlss_engine.cpp",
     "$Root\src\dxr_engine.cpp",
     "$Root\src\render_pipeline.cpp",
     "$Root\src\overlay_ui.cpp",
     "$Root\src\d3d11_hooks.cpp",
     "$Root\src\dxgi_proxy.cpp"
 )
+if ($HasNgxSdk) {
+    $CXXSources = @("$Root\third_party\ngx_sdk\ngx_dynamic_loader.cpp") + $CXXSources
+}
 
 $Objs = @()
 
@@ -105,7 +122,7 @@ $OutDll = Join-Path $BuildDir "dxgi.dll"
 Write-Host "[LD ] Linking $OutDll"
 & $ClangXX -target x86_64-w64-mingw32 -shared -static "-Wl,--enable-stdcall-fixup" `
     "$Root\src\dxgi.def" @Objs `
-    -ld3d11 -ld3dcompiler -luser32 -lgdi32 -ldwmapi -o $OutDll
+    -ld3d11 -ld3dcompiler -luser32 -lgdi32 -ldwmapi -ladvapi32 -o $OutDll
 if ($LASTEXITCODE -ne 0) { throw "Failed linking dxgi.dll" }
 
 Write-Host "Built successfully: $OutDll ($( (Get-Item $OutDll).Length ) bytes)"

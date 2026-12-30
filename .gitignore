@@ -19,14 +19,20 @@
 /src/embedded_overrides.h
 /src/embedded_tony_lut.h
 
-# ---------- heavy local-only trees ----------
+# ---------- heavy local-only trees & proprietary NVIDIA SDK ----------
 /backups/
 /release/
 /tools/dxc/
+/third_party/ngx_sdk/include/
+/third_party/ngx_sdk/LICENSE_NVIDIA_DLSS.txt
+nvngx_dlss.dll
+sl.*.dll
 
 # ---------- runtime output ----------
 open_lighting.log
 open_lighting/dump/
+open_lighting/cache/
+*.dxbc
 *.log
 verify_before.bmp
 verify_after.bmp

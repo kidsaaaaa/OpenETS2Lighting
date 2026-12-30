@@ -1,6 +1,7 @@
 #include "stage3_gi.h"
 #include "dxr_engine.h"
 #include "logger.h"
+#include "dxbc_cache.h"
 #include "embedded_shaders.h"
 #include "embedded_tony_lut.h"
 #include <d3dcompiler.h>
@@ -18,15 +19,16 @@ struct alignas(16) Stage3CBData {
     float halfSize[4];
     float passSize[4];
     float giParams[4];
-    float atmoParams[4];  // x=ssrRoadGloss, y=skyVividness, z=debugView, w=cbIsFogLayout (0=24f840f1, 1=99d7c8e7)
-    float splitParams[4]; // x=splitPos (0=off), y=frameIndex, z=s2Clearcoat, w=s2SkyIBLStrength
-    float cabinParams[4]; // x=s3CabinLight, y=s3GodRays, z=s3Auto24h (0/1), w=s3NightBounce
-    float v8Params[4];    // x=s3ContactShadows, y=s3OpticalGlare, z=s3AtmoMood (0..4), w=pipelineMode (2.0=V14/V15 SVGF)
-    float svgfParams[4];  // x=temporalAlpha (0..0.94), y=multiBounce (0..1.35), z=atrousStep/hiZMode, w=hasValidHistory (0/1)
-    float cloudParams[4]; // x=s3VolumetricClouds, y=s3CloudShadows, z=s3CloudCoverage, w=cloudTimeSec
-    float worldFlags[4];  // x=hasCapturedFogCB (0/1), y=useUE5Atmo (0/1), z=useVBGI (0/1), w=hasCapturedCamPos (0/1)
-    float v20Params[4];   // x=s3DistanceShadows (0..1.5), y=reserved, z=reserved, w=reserved
-    float pad[4][4];      // Pad to exact 256 bytes (16 float4 constants) for D3D11.1 PSSetConstantBuffers1 alignment!
+    float atmoParams[4];   // x=ssrRoadGloss, y=skyVividness, z=debugView, w=cbLayout (0=24f840f1, 1=99d7c8e7, 2=747b5579)
+    float splitParams[4];  // x=splitPos (0=off), y=frameIndex, z=s2Clearcoat, w=s2SkyIBLStrength
+    float cabinParams[4];  // x=s3CabinLight, y=s3GodRays, z=s3Auto24h (0/1), w=s3NightBounce
+    float v8Params[4];     // x=s3ContactShadows, y=s3OpticalGlare, z=s3AtmoMood (0..4), w=pipelineMode (2.0=V14/V15 SVGF)
+    float svgfParams[4];   // x=temporalAlpha (0..0.94), y=multiBounce (0..1.35), z=atrousStep/hiZMode, w=hasValidHistory (0/1)
+    float cloudParams[4];  // x=s3VolumetricClouds, y=s3CloudShadows, z=s3CloudCoverage, w=cloudTimeSec
+    float worldFlags[4];   // x=hasCapturedFogCB (0/1), y=useUE5Atmo (0/1), z=useVBGI (0/1), w=hasCapturedCamPos (0/1)
+    float v20Params[4];    // x=s3DistanceShadows (0..1.5), y=hasRoadViewInB2 (0/1), z=subpixelJitterActive, w=camPosFreshThisFrame
+    float jitterParams[4]; // xy=curJitterPx, zw=prevJitterPx (for jitter-compensated SVGF reprojection!)
+    float pad[3][4];       // Pad to exact 256 bytes (16 float4 constants) for D3D11.1 PSSetConstantBuffers1 alignment!
 };
 
 struct alignas(16) UE5AtmoCBData {
@@ -81,9 +83,8 @@ struct MidFrameStateGuard {
     UINT csCBFirst[3] = {};
     UINT csCBNum[3] = {};
 
-    explicit MidFrameStateGuard(ID3D11DeviceContext* c) : ctx(c) {
+    explicit MidFrameStateGuard(ID3D11DeviceContext* c, ID3D11DeviceContext1* c1 = nullptr) : ctx(c), ctx1(c1) {
         if (!ctx) return;
-        ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), (void**)&ctx1);
         ctx->OMGetRenderTargets(8, rtvs, &dsv);
         ctx->RSGetViewports(&numVP, vps);
         ctx->RSGetScissorRects(&numSc, scs);
@@ -147,7 +148,6 @@ struct MidFrameStateGuard {
                 else if (csCBNum[i] == 0) { csCBNum[i] = 4096; }
             }
             ctx1->CSSetConstantBuffers1(0, 3, csCBs, csCBFirst, csCBNum);
-            ctx1->Release();
         } else {
             ctx->PSSetConstantBuffers(0, 4, cbs);
             ctx->CSSetConstantBuffers(0, 3, csCBs);
@@ -255,6 +255,9 @@ bool Stage3GI::Init(ID3D11Device* device, const std::wstring& dllDir) {
     if (!device) return false;
     m_device = device;
     m_shaderDir = dllDir + L"\\open_lighting\\shaders";
+    m_cacheDir  = dllDir + L"\\open_lighting\\cache";
+    CreateDirectoryW((dllDir + L"\\open_lighting").c_str(), nullptr);
+    CreateDirectoryW(m_cacheDir.c_str(), nullptr);
 
     {
         D3D11_BUFFER_DESC cbd{};
@@ -273,11 +276,18 @@ bool Stage3GI::Init(ID3D11Device* device, const std::wstring& dllDir) {
     m_capturedCBSize = 0;
     m_worldCBSize = 0;
     m_camPosCBSize = 0;
+    m_roadViewCBSize = 0;
     m_initTickMs = GetTickCount64();
 
-    // V18: Always use exact-size CopyResource for ETS2's 2MB dynamic CB0 ring (8 us on RTX 4070) —
-    // avoids D3D11 silent drop of CopySubresourceRegion on D3D11_BIND_CONSTANT_BUFFER!
-    m_supportsPartialCBCopy = false;
+    // V22.4: Query hardware D3D11.1 ConstantBufferPartialUpdate + ConstantBufferOffsetting support:
+    // Enables 256-byte CopySubresourceRegion slices from ETS2's 2MB CB0 ring (8,192x less DMA & 8 MB VRAM saved!)
+    // with automatic exact-size CopyResource fallback on legacy drivers!
+    D3D11_FEATURE_DATA_D3D11_OPTIONS d11Opts{};
+    if (SUCCEEDED(m_device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &d11Opts, sizeof(d11Opts)))) {
+        m_supportsPartialCBCopy = (d11Opts.ConstantBufferPartialUpdate != FALSE) && (d11Opts.ConstantBufferOffsetting != FALSE);
+    } else {
+        m_supportsPartialCBCopy = false;
+    }
 
     // Dummy 256-byte CBs for b2 (ETS2FogCB) & b3/b12 (ETS2WorldCamCB) fallbacks
     {
@@ -404,7 +414,6 @@ void Stage3GI::Shutdown() {
     rel(m_psSunShafts);
     rel(m_psBlurShaftsH);
     rel(m_psBlurShaftsV);
-    rel(m_psVolumetricClouds);
     rel(m_psCompositeHDR);
     rel(m_csUE5Transmittance);
     rel(m_csUE5MultiScatter);
@@ -425,12 +434,16 @@ void Stage3GI::Shutdown() {
     m_vbgiShadersOK = false; rel(m_capturedComposeCB); m_capturedCBSize = 0;
     rel(m_capturedWorldCB); rel(m_dummyWorldCB); m_worldCBSize = 0;
     rel(m_capturedCamPosCB); rel(m_dummyCamPosCB); m_camPosCBSize = 0;
+    rel(m_capturedRoadViewCB); m_roadViewCBSize = 0;
+    rel(m_cachedCtx1); m_cachedCtxOwner = nullptr;
     m_capturedCBFirstConst = 0; m_capturedCBNumConsts = 4096; m_loggedCBInfo = false; m_loggedRainDiag = false;
     m_worldCBFirstConst = 0; m_worldCBNumConsts = 4096; m_hasCapturedWorldCB = false;
     m_hasRainComposeCB = false;
     m_worldCapturedThisFrame = false; m_loggedWorldCBInfo = false;
     m_camPosCBFirstConst = 0; m_camPosCBNumConsts = 4096; m_hasCapturedCamPosCB = false;
     m_camPosCapturedThisFrame = false; m_loggedCamPosCBInfo = false;
+    m_roadViewCBFirstConst = 0; m_roadViewCBNumConsts = 4096; m_hasCapturedRoadViewCB = false;
+    m_roadViewCapturedThisFrame = false; m_loggedRoadViewCBInfo = false;
     rel(m_dummySRV); rel(m_dummyTex);
     rel(m_dummyCubeSRV); rel(m_dummyCubeTex);
     rel(m_dummyUintSRV); rel(m_dummyUintTex);
@@ -443,6 +456,7 @@ void Stage3GI::Shutdown() {
 
 void Stage3GI::ResetHistory() {
     m_hasHistory = false;
+    m_hasPrevMetaFrame = false;
     m_histIndex = 0;
     m_lastExecFrame = 0;
 }
@@ -471,9 +485,9 @@ bool Stage3GI::CompilePS(const std::wstring& diskPath, const char* entry, ID3D11
         }
     }
     if (FAILED(hr)) {
-        hr = D3DCompile(kEmbedded_stage3_gi_ssr_hlsl, std::strlen(kEmbedded_stage3_gi_ssr_hlsl),
-                        "stage3_gi_ssr.hlsl", nullptr, nullptr, entry, "ps_5_0",
-                        D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err);
+        hr = CompileHLSLCached(m_cacheDir, kEmbedded_stage3_gi_ssr_hlsl, std::strlen(kEmbedded_stage3_gi_ssr_hlsl),
+                               "stage3_gi_ssr.hlsl", entry, "ps_5_0",
+                               D3DCOMPILE_OPTIMIZATION_LEVEL3, &blob, &err);
         if (FAILED(hr)) {
             Logger::Error("Stage3GI embedded compile error (%s): %s", entry,
                           err ? (const char*)err->GetBufferPointer() : "unknown");
@@ -509,8 +523,8 @@ bool Stage3GI::CompileCS(const std::wstring& diskPath, const char* embeddedSrc, 
         }
     }
     if (FAILED(hr) && embeddedSrc) {
-        hr = D3DCompile(embeddedSrc, std::strlen(embeddedSrc), dbgName, nullptr, nullptr,
-                        entry, "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err);
+        hr = CompileHLSLCached(m_cacheDir, embeddedSrc, std::strlen(embeddedSrc), dbgName,
+                               entry, "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, &blob, &err);
         if (FAILED(hr)) {
             Logger::Error("Stage3GI V19 CS embedded compile error (%s): %s", entry,
                           err ? (const char*)err->GetBufferPointer() : "unknown");
@@ -574,15 +588,15 @@ bool Stage3GI::ReloadShaders() {
         ID3DBlob* blob = nullptr;
         ID3DBlob* err = nullptr;
         HRESULT hr = E_FAIL;
-        if (GetFileAttributesW(diskPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        if (IsDiskShaderNewerThanBuild(diskPath)) {
             hr = D3DCompileFromFile(diskPath.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
                                     "VS_Stage3Fullscreen", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err);
         }
         if (FAILED(hr)) {
             if (err) { err->Release(); err = nullptr; }
-            hr = D3DCompile(kEmbedded_stage3_gi_ssr_hlsl, std::strlen(kEmbedded_stage3_gi_ssr_hlsl),
-                            "stage3_gi_ssr.hlsl", nullptr, nullptr, "VS_Stage3Fullscreen", "vs_5_0",
-                            D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err);
+            hr = CompileHLSLCached(m_cacheDir, kEmbedded_stage3_gi_ssr_hlsl, std::strlen(kEmbedded_stage3_gi_ssr_hlsl),
+                                   "stage3_gi_ssr.hlsl", "VS_Stage3Fullscreen", "vs_5_0",
+                                   D3DCOMPILE_OPTIMIZATION_LEVEL3, &blob, &err);
         }
         if (err) err->Release();
         if (FAILED(hr) || !blob) { m_shadersOK = false; return false; }
@@ -611,7 +625,6 @@ bool Stage3GI::ReloadShaders() {
     ok &= CompilePS(diskPath, "PS_VolumetricSunShafts",    &m_psSunShafts);
     ok &= CompilePS(diskPath, "PS_BlurShaftsH",            &m_psBlurShaftsH);
     ok &= CompilePS(diskPath, "PS_BlurShaftsV",            &m_psBlurShaftsV);
-    ok &= CompilePS(diskPath, "PS_VolumetricClouds",       &m_psVolumetricClouds);
     ok &= CompilePS(diskPath, "PS_CompositeStage3HDR",     &m_psCompositeHDR);
 
     std::wstring ue5Path  = m_shaderDir + L"\\ue5_atmosphere.hlsl";
@@ -632,8 +645,8 @@ bool Stage3GI::ReloadShaders() {
     ResetHistory();
     m_shadersOK = ok;
     if (ok) {
-        Logger::Info("Stage3GI V19: Pure DX11 Engine compiled OK (18 PS + 1 VS | UE5 4-LUT CS=%d | XeGTAO+VBGI CS=%d | Tony 48^3 LUT=%d).",
-                     m_ue5ShadersOK ? 1 : 0, m_vbgiShadersOK ? 1 : 0, m_tonyLUTSRV ? 1 : 0);
+        Logger::Info("Stage3GI V22.4: Pure DX11 Engine ready via DXBC cache (17 PS + 1 VS | UE5 4-LUT=%d | XeGTAO+VBGI=%d | Tony=%d | 256B-CB=%d).",
+                     m_ue5ShadersOK ? 1 : 0, m_vbgiShadersOK ? 1 : 0, m_tonyLUTSRV ? 1 : 0, m_supportsPartialCBCopy ? 1 : 0);
     }
     return ok;
 }
@@ -645,19 +658,18 @@ void Stage3GI::ReleaseTargets() {
         m_histGI[i].Release();
         m_histMoments[i].Release();
         m_histRefl[i].Release();
+        m_hiZDepth[i].Release();
     }
     if (m_diagStaging) { m_diagStaging->Release(); m_diagStaging = nullptr; }
     m_diagCopyPending = false;
+    m_diagFrameCounter = 0;
     for (int i = 0; i < 3; ++i) {
         m_halfHDR[i].Release();
-        m_hiZDepth[i].Release();
     }
     m_halfAlbedoAO.Release();
-    m_halfSpecGloss.Release();
     m_contactShadow.Release();
     m_ssgiRaw.Release();
     m_ssgiTemp.Release();
-    m_ssgiPong.Release();
     m_ssgiDenoised.Release();
     m_ssrRaw.Release();
     m_ssrTemp.Release();
@@ -665,16 +677,16 @@ void Stage3GI::ReleaseTargets() {
     m_godRaysRaw.Release();
     m_godRaysTemp.Release();
     m_godRays.Release();
-    m_volClouds.Release();
     m_hdrEnhanced.Release();
     m_bentNormalRaw.Release();
     m_bentNormal.Release();
     m_fullW = m_fullH = m_halfW = m_halfH = 0;
+    m_activePerfTier = -1;
     ResetHistory();
 }
 
 bool Stage3GI::EnsureCapturedCB(UINT byteWidth) {
-    if (!m_device || byteWidth < 160) return false;
+    if (!m_device || byteWidth < 144) return false;
     if (m_capturedComposeCB && m_capturedCBSize == byteWidth) return true;
     if (m_capturedComposeCB) { m_capturedComposeCB->Release(); m_capturedComposeCB = nullptr; }
     m_capturedCBSize = 0;
@@ -688,7 +700,7 @@ bool Stage3GI::EnsureCapturedCB(UINT byteWidth) {
         return false;
     }
     m_capturedCBSize = byteWidth;
-    Logger::Info("Stage3GI V18: Created exact-size CB0 mirror (%u bytes) for 100%% reliable D3D11.1 ring capture.", byteWidth);
+    Logger::Info("Stage3GI V22.4: Created CB0 mirror (%u bytes, partialSlice=%d).", byteWidth, m_supportsPartialCBCopy ? 1 : 0);
     return true;
 }
 
@@ -728,63 +740,93 @@ bool Stage3GI::EnsureCapturedCamPosCB(UINT byteWidth) {
     return true;
 }
 
-void Stage3GI::BindComposeCBToSlot(ID3D11DeviceContext* ctx, UINT slot) const {
-    if (!ctx) return;
-    ID3D11Buffer* buf = (m_hasRainComposeCB && m_capturedComposeCB) ? m_capturedComposeCB : m_dummyWorldCB;
-    if (!buf) return;
-    ID3D11DeviceContext1* ctx1 = nullptr;
-    if (SUCCEEDED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), (void**)&ctx1)) && ctx1) {
-        UINT first = (m_hasRainComposeCB && m_capturedComposeCB) ? m_capturedCBFirstConst : 0;
-        UINT num   = (m_hasRainComposeCB && m_capturedComposeCB)
-                   ? ((m_capturedCBNumConsts >= 16) ? m_capturedCBNumConsts : 4096)
-                   : 16;
-        ctx1->PSSetConstantBuffers1(slot, 1, &buf, &first, &num);
-        ctx1->Release();
-    } else {
-        ctx->PSSetConstantBuffers(slot, 1, &buf);
+bool Stage3GI::EnsureCapturedRoadViewCB(UINT byteWidth) {
+    if (!m_device || byteWidth < 96) return false;
+    if (m_capturedRoadViewCB && m_roadViewCBSize == byteWidth) return true;
+    if (m_capturedRoadViewCB) { m_capturedRoadViewCB->Release(); m_capturedRoadViewCB = nullptr; }
+    m_roadViewCBSize = 0;
+
+    D3D11_BUFFER_DESC cbd{};
+    cbd.ByteWidth = byteWidth;
+    cbd.Usage = D3D11_USAGE_DEFAULT;
+    cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    if (FAILED(m_device->CreateBuffer(&cbd, nullptr, &m_capturedRoadViewCB)) || !m_capturedRoadViewCB) {
+        Logger::Error("Stage3GI V21.2: Failed to create Road VS CB0 mirror (%u bytes)", byteWidth);
+        return false;
     }
+    m_roadViewCBSize = byteWidth;
+    return true;
+}
+
+ID3D11DeviceContext1* Stage3GI::GetCachedContext1(ID3D11DeviceContext* ctx) const {
+    if (!ctx) return nullptr;
+    if (m_cachedCtxOwner == ctx) return m_cachedCtx1;
+    if (m_cachedCtx1) { m_cachedCtx1->Release(); m_cachedCtx1 = nullptr; }
+    m_cachedCtxOwner = ctx;
+    ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), (void**)&m_cachedCtx1);
+    return m_cachedCtx1;
 }
 
 void Stage3GI::BindWorldCamCBToSlot(ID3D11DeviceContext* ctx, UINT slot) const {
     if (!ctx) return;
     ID3D11Buffer* buf = (m_hasCapturedCamPosCB && m_capturedCamPosCB) ? m_capturedCamPosCB : m_dummyCamPosCB;
     if (!buf) return;
-    ID3D11DeviceContext1* ctx1 = nullptr;
-    if (SUCCEEDED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), (void**)&ctx1)) && ctx1) {
+    if (ID3D11DeviceContext1* ctx1 = GetCachedContext1(ctx)) {
         UINT first = (m_hasCapturedCamPosCB && m_capturedCamPosCB) ? m_camPosCBFirstConst : 0;
         UINT num   = (m_hasCapturedCamPosCB && m_capturedCamPosCB)
                    ? ((m_camPosCBNumConsts >= 16) ? m_camPosCBNumConsts : 4096)
                    : 16;
         ctx1->PSSetConstantBuffers1(slot, 1, &buf, &first, &num);
-        ctx1->Release();
     } else {
         ctx->PSSetConstantBuffers(slot, 1, &buf);
     }
 }
 
-bool Stage3GI::EnsureTargets(uint32_t fullW, uint32_t fullH) {
-    if (fullW == 0 || fullH == 0) return false;
-    if (m_fullW == fullW && m_fullH == fullH && m_hdrEnhanced.srv) return true;
-
-    ReleaseTargets();
-    uint32_t hw = std::max(1u, fullW / 2);
-    uint32_t hh = std::max(1u, fullH / 2);
-    if (hh > 1440) { hw = std::max(1u, hw / 2); hh = std::max(1u, hh / 2); }
-
+bool Stage3GI::EnsureMetaTargets() {
+    if (!m_device) return false;
+    if (m_histMeta[0].rtv && m_histMeta[1].rtv) return true;
     bool ok = true;
     for (int i = 0; i < 2; ++i) {
-        ok &= m_histMeta[i].Create(m_device, 8, 1, DXGI_FORMAT_R32G32B32A32_FLOAT);
+        ok &= m_histMeta[i].Create(m_device, 12, 1, DXGI_FORMAT_R32G32B32A32_FLOAT);
+    }
+    if (!m_diagStaging) {
+        D3D11_TEXTURE2D_DESC sd{};
+        sd.Width = 12; sd.Height = 1; sd.MipLevels = 1; sd.ArraySize = 1;
+        sd.Format = DXGI_FORMAT_R32G32B32A32_FLOAT; sd.SampleDesc.Count = 1;
+        sd.Usage = D3D11_USAGE_STAGING; sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        m_device->CreateTexture2D(&sd, nullptr, &m_diagStaging);
+    }
+    return ok;
+}
+
+bool Stage3GI::EnsureTargets(uint32_t fullW, uint32_t fullH, int perfTier) {
+    if (fullW == 0 || fullH == 0) return false;
+    const int clampedTier = std::max(0, std::min(2, perfTier));
+    if (m_fullW == fullW && m_fullH == fullH && m_activePerfTier == clampedTier && m_hdrEnhanced.srv) return true;
+
+    ReleaseTargets();
+    // V22.4 Aspect-Preserving Square-Pixel Scaling:
+    // Normalize ETS2 200% double-height scaling (e.g. 2560x3200 -> 2560x1600) BEFORE tier downscaling,
+    // then halve W & H together if exceeding 1920x1440 -> guarantees exact 1:1 square pixels on ALL Tiers (0/1/2)
+    // and ALL ETS2 scaling percentages (50%/67%/75%/100%/200%/400%)!
+    uint32_t baseW = fullW;
+    uint32_t baseH = fullH;
+    if (baseH > baseW && baseH >= 1440u) {
+        baseH = std::max(360u, baseH / 2u);
+    }
+    uint32_t hw = (clampedTier >= 2) ? std::max(320u, (baseW * 2u) / 5u) : std::max(1u, baseW / 2u);
+    uint32_t hh = (clampedTier >= 2) ? std::max(180u, (baseH * 2u) / 5u) : std::max(1u, baseH / 2u);
+    while (hw > 1920u || hh > 1440u) {
+        hw = std::max(1u, hw / 2u);
+        hh = std::max(1u, hh / 2u);
+    }
+
+    bool ok = EnsureMetaTargets();
+    for (int i = 0; i < 2; ++i) {
         ok &= m_histDepthNorm[i].Create(m_device, hw, hh, DXGI_FORMAT_R32G32B32A32_FLOAT);
         ok &= m_histGI[i].Create(m_device, hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT);
         ok &= m_histMoments[i].Create(m_device, hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT);
         ok &= m_histRefl[i].Create(m_device, hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT);
-    }
-    {
-        D3D11_TEXTURE2D_DESC sd{};
-        sd.Width = 8; sd.Height = 1; sd.MipLevels = 1; sd.ArraySize = 1;
-        sd.Format = DXGI_FORMAT_R32G32B32A32_FLOAT; sd.SampleDesc.Count = 1;
-        sd.Usage = D3D11_USAGE_STAGING; sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        m_device->CreateTexture2D(&sd, nullptr, &m_diagStaging);
     }
     ok &= m_halfHDR[0].Create(m_device, hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT);
     ok &= m_halfHDR[1].Create(m_device, std::max(1u, hw / 2), std::max(1u, hh / 2), DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -793,11 +835,14 @@ bool Stage3GI::EnsureTargets(uint32_t fullW, uint32_t fullH) {
     ok &= m_hiZDepth[0].Create(m_device, std::max(1u, hw / 2), std::max(1u, hh / 2), DXGI_FORMAT_R32_FLOAT);
     ok &= m_hiZDepth[1].Create(m_device, std::max(1u, hw / 4), std::max(1u, hh / 4), DXGI_FORMAT_R32_FLOAT);
 
-    ok &= m_halfAlbedoAO.Create(m_device, hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    // V22.4: R8G8B8A8_UNORM half-bandwidth albedo+AO & skip unused m_ssgiTemp on PerfTier 1/2!
+    ok &= m_halfAlbedoAO.Create(m_device, hw, hh, DXGI_FORMAT_R8G8B8A8_UNORM);
     ok &= m_contactShadow.Create(m_device, hw, hh, DXGI_FORMAT_R16_FLOAT);
 
     ok &= m_ssgiRaw.Create(m_device, hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT, true); // RTV + UAV for V19 XeGTAO+VBGI CS!
-    ok &= m_ssgiTemp.Create(m_device, hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    if (clampedTier <= 0) {
+        ok &= m_ssgiTemp.Create(m_device, hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    }
     ok &= m_ssgiDenoised.Create(m_device, hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT);
     ok &= m_bentNormalRaw.Create(m_device, hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT, true);
     ok &= m_bentNormal.Create(m_device, hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT, true);
@@ -816,8 +861,9 @@ bool Stage3GI::EnsureTargets(uint32_t fullW, uint32_t fullH) {
     if (ok) {
         m_fullW = fullW; m_fullH = fullH;
         m_halfW = hw;    m_halfH = hh;
-        Logger::Info("Stage3GI V14: Allocated Pure DX11 ReSTIR SSPT + SVGF + Hi-Z targets (Full=%ux%u, PathTrace=%ux%u)",
-                     fullW, fullH, hw, hh);
+        m_activePerfTier = clampedTier;
+        Logger::Info("Stage3GI V22.4: Allocated Pure DX11 ReSTIR SSPT + SVGF + Hi-Z targets (Full=%ux%u, PathTrace=%ux%u, PerfTier=%d)",
+                     fullW, fullH, hw, hh, clampedTier);
     } else {
         ReleaseTargets();
     }
@@ -827,6 +873,15 @@ bool Stage3GI::EnsureTargets(uint32_t fullW, uint32_t fullH) {
 void Stage3GI::EndFrameReleaseRefs() {
     if (!m_ranThisFrame) {
         if (m_missFrames < 1000u) m_missFrames++;
+        // V22.4: Clear stale weather/world CB flags & telemetry after menu/loading screens or F10 toggle!
+        if (m_missFrames == 16u) {
+            m_hasRainComposeCB = false;
+            m_hasCapturedCamPosCB = false;
+            m_hasCapturedRoadViewCB = false;
+            m_liveRainLevel = 0.0f;
+            m_liveHasSun = false;
+            m_liveAvgLum = 0.28f;
+        }
     } else {
         m_missFrames = 0;
     }
@@ -839,11 +894,80 @@ void Stage3GI::EndFrameReleaseRefs() {
     m_capW = m_capH = 0;
     m_hasCapturedGBuffer = false;
     m_hasCapturedCB = false;
-    m_cbIsFogLayout = false;
+    m_cbLayout = 0;
     m_worldCapturedThisFrame = false;
     m_camPosCapturedThisFrame = false;
+    m_roadViewCapturedThisFrame = false;
+    m_ranPreAAPrevFrame = m_ranPreAAThisFrame;
     m_ranThisFrame = false;
     m_ranPreAAThisFrame = false;
+}
+
+void Stage3GI::CaptureRoadViewMatrixOnce(ID3D11DeviceContext* ctx, uint32_t elemCount) {
+    if (!IsReady() || !ctx || m_roadViewCapturedThisFrame || elemCount < 120u) return;
+
+    // Verify we are rendering to the full-resolution main G-Buffer (NEVER a smaller mirror/CMS pass!)
+    ID3D11RenderTargetView* rtv0 = nullptr;
+    ctx->OMGetRenderTargets(1, &rtv0, nullptr);
+    if (!rtv0) return;
+    uint32_t rtW = 0, rtH = 0;
+    ID3D11Resource* res = nullptr;
+    rtv0->GetResource(&res);
+    rtv0->Release();
+    if (res) {
+        ID3D11Texture2D* t2 = nullptr;
+        if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&t2)) && t2) {
+            D3D11_TEXTURE2D_DESC td{};
+            t2->GetDesc(&td);
+            rtW = td.Width; rtH = td.Height;
+            t2->Release();
+        }
+        res->Release();
+    }
+    if (rtW < 640 || rtH < 360) return;
+    // Mirror-clobber guard (rejects square <=1024x1024 digital mirrors even on frame 1!)
+    if (rtW <= 1024u && rtH <= 1024u && rtW == rtH && m_missFrames < 2u) {
+        return;
+    }
+
+    ID3D11Buffer* vsCB0 = nullptr;
+    UINT firstConst = 0, numConsts = 4096;
+    if (ID3D11DeviceContext1* ctx1 = GetCachedContext1(ctx)) {
+        ctx1->VSGetConstantBuffers1(0, 1, &vsCB0, &firstConst, &numConsts);
+    } else {
+        ctx->VSGetConstantBuffers(0, 1, &vsCB0);
+    }
+    if (vsCB0) {
+        D3D11_BUFFER_DESC desc{};
+        vsCB0->GetDesc(&desc);
+        const bool canSlice = m_supportsPartialCBCopy && (firstConst % 16u == 0u) &&
+                              ((uint64_t)firstConst * 16ULL + 256ULL <= desc.ByteWidth);
+        if (canSlice && EnsureCapturedRoadViewCB(256u)) {
+            D3D11_BOX box{ firstConst * 16u, 0, 0, firstConst * 16u + 256u, 1, 1 };
+            ctx->CopySubresourceRegion(m_capturedRoadViewCB, 0, 0, 0, 0, vsCB0, 0, &box);
+            m_roadViewCBFirstConst      = 0;
+            m_roadViewCBNumConsts       = 16;
+            m_hasCapturedRoadViewCB     = true;
+            m_roadViewCapturedThisFrame = true;
+            if (!m_loggedRoadViewCBInfo) {
+                m_loggedRoadViewCBInfo = true;
+                Logger::Info("Stage3GI V22.4: Captured Road VS CB0 256B slice (src=%uB, FirstConst=%u) — 6-DOF SVGF active!",
+                             desc.ByteWidth, firstConst);
+            }
+        } else if (desc.ByteWidth >= 96 && EnsureCapturedRoadViewCB(desc.ByteWidth)) {
+            ctx->CopyResource(m_capturedRoadViewCB, vsCB0);
+            m_roadViewCBFirstConst      = firstConst;
+            m_roadViewCBNumConsts       = (numConsts >= 16) ? numConsts : 4096;
+            m_hasCapturedRoadViewCB     = true;
+            m_roadViewCapturedThisFrame = true;
+            if (!m_loggedRoadViewCBInfo) {
+                m_loggedRoadViewCBInfo = true;
+                Logger::Info("Stage3GI V22.4: Captured Road VS CB0 full (%u bytes, FirstConst=%u) — 6-DOF SVGF active!",
+                             desc.ByteWidth, m_roadViewCBFirstConst);
+            }
+        }
+        vsCB0->Release();
+    }
 }
 
 void Stage3GI::CaptureWorldCameraAtFoliage(ID3D11DeviceContext* ctx) {
@@ -867,30 +991,41 @@ void Stage3GI::CaptureWorldCameraAtFoliage(ID3D11DeviceContext* ctx) {
         }
         res->Release();
     }
-    if (texW < 1024 || texH < 576) return;
+    if (texW < 640 || texH < 360) return;
 
-    // Mirror-clobber protection: ignore smaller mirror/CMS foliage draws!
+    // Mirror-clobber protection: ignore smaller mirror/CMS foliage draws even on frame 1!
     const uint64_t area     = (uint64_t)texW    * (uint64_t)texH;
     const uint64_t capArea  = (uint64_t)m_capW  * (uint64_t)m_capH;
-    const uint64_t fullArea = (uint64_t)m_fullW * (uint64_t)m_fullH;
     if ((capArea > 0 && area < capArea) ||
-        (m_fullW >= 1024 && m_fullH >= 576 && m_missFrames < 30u && area < fullArea)) {
+        (texW <= 1024u && texH <= 1024u && texW == texH && m_missFrames < 2u)) {
         return;
     }
 
     ID3D11Buffer* cb0 = nullptr;
     UINT firstConst = 0, numConsts = 4096;
-    ID3D11DeviceContext1* ctx1 = nullptr;
-    if (SUCCEEDED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), (void**)&ctx1)) && ctx1) {
+    if (ID3D11DeviceContext1* ctx1 = GetCachedContext1(ctx)) {
         ctx1->PSGetConstantBuffers1(0, 1, &cb0, &firstConst, &numConsts);
-        ctx1->Release();
     } else {
         ctx->PSGetConstantBuffers(0, 1, &cb0);
     }
     if (cb0) {
         D3D11_BUFFER_DESC desc{};
         cb0->GetDesc(&desc);
-        if (desc.ByteWidth >= 64 && EnsureCapturedCamPosCB(desc.ByteWidth)) {
+        const bool canSlice = m_supportsPartialCBCopy && (firstConst % 16u == 0u) &&
+                              ((uint64_t)firstConst * 16ULL + 256ULL <= desc.ByteWidth);
+        if (canSlice && EnsureCapturedCamPosCB(256u)) {
+            D3D11_BOX box{ firstConst * 16u, 0, 0, firstConst * 16u + 256u, 1, 1 };
+            ctx->CopySubresourceRegion(m_capturedCamPosCB, 0, 0, 0, 0, cb0, 0, &box);
+            m_camPosCBFirstConst      = 0;
+            m_camPosCBNumConsts       = 16;
+            m_hasCapturedCamPosCB     = true;
+            m_camPosCapturedThisFrame = true;
+            if (!m_loggedCamPosCBInfo) {
+                m_loggedCamPosCBInfo = true;
+                Logger::Info("Stage3GI V22.4: Captured World CamPos CB0 256B slice (src=%uB, FirstConst=%u) — 100%% Earth-Locked!",
+                             desc.ByteWidth, firstConst);
+            }
+        } else if (desc.ByteWidth >= 64 && EnsureCapturedCamPosCB(desc.ByteWidth)) {
             ctx->CopyResource(m_capturedCamPosCB, cb0);
             m_camPosCBFirstConst      = firstConst;
             m_camPosCBNumConsts       = (numConsts >= 16) ? numConsts : 4096;
@@ -898,7 +1033,7 @@ void Stage3GI::CaptureWorldCameraAtFoliage(ID3D11DeviceContext* ctx) {
             m_camPosCapturedThisFrame = true;
             if (!m_loggedCamPosCBInfo) {
                 m_loggedCamPosCBInfo = true;
-                Logger::Info("Stage3GI V20.0: Captured Live Earth World Camera CB0 (%u bytes, FirstConst=%u) — 100%% Earth-Locked Puddles, Ripples & Cloud Shadows ACTIVE!",
+                Logger::Info("Stage3GI V22.4: Captured World CamPos CB0 full (%u bytes, FirstConst=%u) — 100%% Earth-Locked!",
                              desc.ByteWidth, m_camPosCBFirstConst);
             }
         }
@@ -906,7 +1041,7 @@ void Stage3GI::CaptureWorldCameraAtFoliage(ID3D11DeviceContext* ctx) {
     }
 }
 
-void Stage3GI::CaptureGBufferAtMainCompose(ID3D11DeviceContext* ctx, bool isSunnyDryVariant) {
+void Stage3GI::CaptureGBufferAtMainCompose(ID3D11DeviceContext* ctx, ComposeMode mode) {
     if (!IsReady() || !ctx) return;
 
     ID3D11ShaderResourceView* gbuf[4] = {};
@@ -926,38 +1061,33 @@ void Stage3GI::CaptureGBufferAtMainCompose(ID3D11DeviceContext* ctx, bool isSunn
             res->Release();
         }
     }
-    if (albedoW < 1024 || albedoH < 576) {
+    if (albedoW < 640 || albedoH < 360) {
         for (auto* s : gbuf) if (s) s->Release();
         return;
     }
 
-    // V19.2 MIRROR-CLOBBER PROTECTION:
-    // Electronic digital camera mirrors (Volvo FH Aero CMS) / Ultra mirrors render at >=1024x1024!
-    // NEVER allow a smaller mirror pass to overwrite the full-resolution main cabin scene (e.g. 2560x3200)!
+    // V22.4 MIRROR-CLOBBER + INSTANT LIVE SCALING SWITCH PROTECTION (rejects square <=1024 mirrors even on frame 1!):
     const uint64_t area     = (uint64_t)albedoW * (uint64_t)albedoH;
     const uint64_t capArea  = (uint64_t)m_capW  * (uint64_t)m_capH;
-    const uint64_t fullArea = (uint64_t)m_fullW * (uint64_t)m_fullH;
     if ((capArea > 0 && area < capArea) ||
-        (m_fullW >= 1024 && m_fullH >= 576 && m_missFrames < 30u && area < fullArea)) {
+        (albedoW <= 1024u && albedoH <= 1024u && albedoW == albedoH && m_missFrames < 2u)) {
         if (!m_loggedMirrorSkip) {
             m_loggedMirrorSkip = true;
-            Logger::Info("Stage3GI V19.2: Ignored smaller mirror/CMS compose pass (%ux%u vs main %ux%u) to protect 1st-person cabin!",
+            Logger::Info("Stage3GI V22.4: Ignored smaller mirror/CMS compose pass (%ux%u vs main %ux%u) to protect 1st-person cabin!",
                          albedoW, albedoH, m_fullW ? m_fullW : m_capW, m_fullH ? m_fullH : m_capH);
         }
         for (auto* s : gbuf) if (s) s->Release();
         return;
     }
 
-    // V19.2 RAINY EXTERIOR + DRY 1ST-PERSON CABIN DUAL-PASS PROTECTION:
-    // On rainy days in 1st-person view, ETS2 renders rainy exterior (24f840f1) AND dry cabin interior (6c5eb047)
-    // at full resolution! Preserve m_hasCapturedCB & m_capEnvCube from 24f840f1 while updating G-Buffer SRVs!
+    const bool isSunnyDryVariant = (mode == ComposeMode::Sunny);
     const bool preserveCBForDryCabin = isSunnyDryVariant && m_hasCapturedCB && (m_capW == albedoW && m_capH == albedoH);
 
     auto rel = [](ID3D11ShaderResourceView*& p) { if (p) { p->Release(); p = nullptr; } };
     if (!preserveCBForDryCabin) {
         rel(m_capEnvCube);
         m_hasCapturedCB = false;
-        m_cbIsFogLayout = false;
+        m_cbLayout = (mode == ComposeMode::NonPlanarRain) ? 2 : 0;
     } else if (!m_loggedCabinDualPass) {
         m_loggedCabinDualPass = true;
         Logger::Info("Stage3GI V19.2: Preserved rainy CB0 across dry 1st-person cabin compose pass (%ux%u) — Interior V19 LOCKED!",
@@ -979,51 +1109,44 @@ void Stage3GI::CaptureGBufferAtMainCompose(ID3D11DeviceContext* ctx, bool isSunn
         ctx->PSGetShaderResources(1, 1, &m_capEnvCube);
         ID3D11Buffer* cb0 = nullptr;
         UINT firstConst = 0, numConsts = 4096;
-        ID3D11DeviceContext1* ctx1 = nullptr;
-        if (SUCCEEDED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), (void**)&ctx1)) && ctx1) {
+        if (ID3D11DeviceContext1* ctx1 = GetCachedContext1(ctx)) {
             ctx1->PSGetConstantBuffers1(0, 1, &cb0, &firstConst, &numConsts);
-            ctx1->Release();
         } else {
             ctx->PSGetConstantBuffers(0, 1, &cb0);
         }
         if (cb0) {
             D3D11_BUFFER_DESC desc{};
             cb0->GetDesc(&desc);
-            if (desc.ByteWidth >= 176 && EnsureCapturedCB(desc.ByteWidth)) {
+            const UINT minReq = (mode == ComposeMode::NonPlanarRain) ? 144u : 176u;
+            const bool canSlice = m_supportsPartialCBCopy && (firstConst % 16u == 0u) &&
+                                  ((uint64_t)firstConst * 16ULL + 256ULL <= desc.ByteWidth);
+            bool copied = false;
+            if (canSlice && EnsureCapturedCB(256u)) {
+                D3D11_BOX box{ firstConst * 16u, 0, 0, firstConst * 16u + 256u, 1, 1 };
+                ctx->CopySubresourceRegion(m_capturedComposeCB, 0, 0, 0, 0, cb0, 0, &box);
+                m_capturedCBFirstConst = 0;
+                m_capturedCBNumConsts  = 16;
+                copied = true;
+            } else if (desc.ByteWidth >= minReq && EnsureCapturedCB(desc.ByteWidth)) {
                 ctx->CopyResource(m_capturedComposeCB, cb0);
                 m_capturedCBFirstConst = firstConst;
                 m_capturedCBNumConsts  = (numConsts >= 16) ? numConsts : 4096;
+                copied = true;
+            }
+            if (copied) {
                 m_hasCapturedCB = true;
                 m_hasRainComposeCB = true;
-                m_cbIsFogLayout = false;
+                m_cbLayout = (mode == ComposeMode::NonPlanarRain) ? 2 : 0;
                 if (!m_loggedCBInfo) {
                     m_loggedCBInfo = true;
-                    Logger::Info("Stage3GI V18: Captured ETS2 compose CB0 (%u bytes, FirstConst=%u, NumConsts=%u)",
-                                 desc.ByteWidth, m_capturedCBFirstConst, m_capturedCBNumConsts);
+                    Logger::Info("Stage3GI V22.4: Captured ETS2 compose CB0 (layout=%d, src=%uB -> mirror=%uB, FirstConst=%u)",
+                                 m_cbLayout, desc.ByteWidth, m_capturedCBSize, firstConst);
                 }
                 if (!m_loggedRainDiag) {
                     m_loggedRainDiag = true;
-                    uint32_t planarW = 0, planarH = 0;
-                    int  planarFmt = 0;
-                    ID3D11ShaderResourceView* planarSRV = nullptr;
-                    ctx->PSGetShaderResources(0, 1, &planarSRV);
-                    if (planarSRV) {
-                        ID3D11Resource* pr = nullptr;
-                        planarSRV->GetResource(&pr);
-                        if (pr) {
-                            ID3D11Texture2D* pt = nullptr;
-                            if (SUCCEEDED(pr->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&pt)) && pt) {
-                                D3D11_TEXTURE2D_DESC ptd{};
-                                pt->GetDesc(&ptd);
-                                planarW = ptd.Width; planarH = ptd.Height; planarFmt = (int)ptd.Format;
-                                pt->Release();
-                            }
-                            pr->Release();
-                        }
-                        planarSRV->Release();
-                    }
-                    Logger::Info("Stage3GI V20.0: Rainy/Planar Compose (24f840f1) active — planarT0=%ux%u fmt=%d worldCam=%d (Earth-Locked Ripples/Puddles, Distance SSS 360m & Volumetric Foliage READY!)",
-                                 planarW, planarH, planarFmt, m_hasCapturedCamPosCB ? 1 : 0);
+                    Logger::Info("Stage3GI V22.4: Rainy Compose (%s, layout=%d) active — worldCam=%d!",
+                                 (m_cbLayout == 2) ? "747b5579 Non-Planar" : "24f840f1 Planar",
+                                 m_cbLayout, m_hasCapturedCamPosCB ? 1 : 0);
                 }
             }
             cb0->Release();
@@ -1053,17 +1176,16 @@ void Stage3GI::CaptureFrustumAtMainFog(ID3D11DeviceContext* ctx) {
         res->Release();
     }
 
-    if (texW < 1024 || texH < 576) {
+    if (texW < 640 || texH < 360) {
         fogDepthSRV->Release();
         return;
     }
 
-    // V19.2 MIRROR-CLOBBER PROTECTION on Fog pass (99d7c8e7) too!
+    // V22.4 MIRROR-CLOBBER PROTECTION on Fog pass (99d7c8e7) even on frame 1!
     const uint64_t area     = (uint64_t)texW    * (uint64_t)texH;
     const uint64_t capArea  = (uint64_t)m_capW  * (uint64_t)m_capH;
-    const uint64_t fullArea = (uint64_t)m_fullW * (uint64_t)m_fullH;
     if ((capArea > 0 && area < capArea) ||
-        (m_fullW >= 1024 && m_fullH >= 576 && m_missFrames < 30u && area < fullArea)) {
+        (texW <= 1024u && texH <= 1024u && texW == texH && m_missFrames < 2u)) {
         fogDepthSRV->Release();
         return;
     }
@@ -1073,46 +1195,68 @@ void Stage3GI::CaptureFrustumAtMainFog(ID3D11DeviceContext* ctx) {
     m_capW = texW;
     m_capH = texH;
 
-    // V18 Dual-CB Capture:
-    //  - Normal sunny frame (!m_hasCapturedCB): capture 99d7c8e7 CB0 into b1 (m_capturedComposeCB, fogLayout=1).
-    //  - Weather 3.x / planar-refl frame (24f840f1 already in b1): ALSO capture 99d7c8e7 CB0 into b2 (m_capturedWorldCB)
+    // V22.4 Dual-CB 256B Slice Capture:
+    //  - Normal sunny frame (!m_hasCapturedCB): capture 99d7c8e7 CB0 into b1 (m_capturedComposeCB, cbLayout=1).
+    //  - Rainy frame (24f840f1 layout=0 OR 747b5579 layout=2 in b1): ALSO capture 99d7c8e7 CB0 into b2 (m_capturedWorldCB)
     //    so we have BOTH live rainLevel (b1) AND live sunDir/worldUp (b2) simultaneously!
     ID3D11Buffer* cb0 = nullptr;
     UINT firstConst = 0, numConsts = 4096;
-    ID3D11DeviceContext1* ctx1 = nullptr;
-    if (SUCCEEDED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), (void**)&ctx1)) && ctx1) {
+    if (ID3D11DeviceContext1* ctx1 = GetCachedContext1(ctx)) {
         ctx1->PSGetConstantBuffers1(0, 1, &cb0, &firstConst, &numConsts);
-        ctx1->Release();
     } else {
         ctx->PSGetConstantBuffers(0, 1, &cb0);
     }
     if (cb0) {
         D3D11_BUFFER_DESC desc{};
         cb0->GetDesc(&desc);
+        const bool canSlice = m_supportsPartialCBCopy && (firstConst % 16u == 0u) &&
+                              ((uint64_t)firstConst * 16ULL + 256ULL <= desc.ByteWidth);
         if (!m_hasCapturedCB) {
-            if (desc.ByteWidth >= 160 && EnsureCapturedCB(desc.ByteWidth)) {
+            bool copied = false;
+            if (canSlice && EnsureCapturedCB(256u)) {
+                D3D11_BOX box{ firstConst * 16u, 0, 0, firstConst * 16u + 256u, 1, 1 };
+                ctx->CopySubresourceRegion(m_capturedComposeCB, 0, 0, 0, 0, cb0, 0, &box);
+                m_capturedCBFirstConst = 0;
+                m_capturedCBNumConsts  = 16;
+                copied = true;
+            } else if (desc.ByteWidth >= 160 && EnsureCapturedCB(desc.ByteWidth)) {
                 ctx->CopyResource(m_capturedComposeCB, cb0);
                 m_capturedCBFirstConst = firstConst;
                 m_capturedCBNumConsts  = (numConsts >= 16) ? numConsts : 4096;
+                copied = true;
+            }
+            if (copied) {
                 m_hasCapturedCB = true;
                 m_hasRainComposeCB = false;
-                m_cbIsFogLayout = true;
+                m_cbLayout = 1;
                 if (!m_loggedCBInfo) {
                     m_loggedCBInfo = true;
-                    Logger::Info("Stage3GI V18: Captured ETS2 fog CB0 (%u bytes, FirstConst=%u, NumConsts=%u)",
-                                 desc.ByteWidth, m_capturedCBFirstConst, m_capturedCBNumConsts);
+                    Logger::Info("Stage3GI V22.4: Captured ETS2 fog CB0 (src=%uB -> mirror=%uB, FirstConst=%u)",
+                                 desc.ByteWidth, m_capturedCBSize, firstConst);
                 }
             }
-        } else if (!m_cbIsFogLayout && desc.ByteWidth >= 160 && EnsureCapturedWorldCB(desc.ByteWidth)) {
-            ctx->CopyResource(m_capturedWorldCB, cb0);
-            m_worldCBFirstConst      = firstConst;
-            m_worldCBNumConsts       = (numConsts >= 16) ? numConsts : 4096;
-            m_hasCapturedWorldCB     = true;
-            m_worldCapturedThisFrame = true;
-            if (!m_loggedWorldCBInfo) {
-                m_loggedWorldCBInfo = true;
-                Logger::Info("Stage3GI V18: Dual-CB active! Captured secondary Fog/Sun CB0 (%u bytes, FirstConst=%u) alongside 24f840f1!",
-                             desc.ByteWidth, m_worldCBFirstConst);
+        } else if (m_cbLayout != 1) {
+            bool copied = false;
+            if (canSlice && EnsureCapturedWorldCB(256u)) {
+                D3D11_BOX box{ firstConst * 16u, 0, 0, firstConst * 16u + 256u, 1, 1 };
+                ctx->CopySubresourceRegion(m_capturedWorldCB, 0, 0, 0, 0, cb0, 0, &box);
+                m_worldCBFirstConst = 0;
+                m_worldCBNumConsts  = 16;
+                copied = true;
+            } else if (desc.ByteWidth >= 160 && EnsureCapturedWorldCB(desc.ByteWidth)) {
+                ctx->CopyResource(m_capturedWorldCB, cb0);
+                m_worldCBFirstConst = firstConst;
+                m_worldCBNumConsts  = (numConsts >= 16) ? numConsts : 4096;
+                copied = true;
+            }
+            if (copied) {
+                m_hasCapturedWorldCB     = true;
+                m_worldCapturedThisFrame = true;
+                if (!m_loggedWorldCBInfo) {
+                    m_loggedWorldCBInfo = true;
+                    Logger::Info("Stage3GI V22.4: Dual-CB active! Captured secondary Fog/Sun CB0 (src=%uB -> mirror=%uB, FirstConst=%u)!",
+                                 desc.ByteWidth, m_worldCBSize, firstConst);
+                }
             }
         }
         cb0->Release();
@@ -1127,6 +1271,10 @@ ID3D11ShaderResourceView* Stage3GI::ExecuteBeforeTonemap(ID3D11DeviceContext* ct
                                                          uint32_t frameIndex,
                                                          DxrEngine* /*dxr*/) {
     if (!IsReady() || !ctx || !origHdrSRV || !cfg.enabled || !cfg.enableStage3GI) {
+        if (!cfg.enabled || !cfg.enableStage3GI) {
+            m_liveRainLevel = 0.0f;
+            m_liveHasSun = false;
+        }
         return nullptr;
     }
     if (!m_hasCapturedGBuffer || m_ranThisFrame) {
@@ -1162,7 +1310,7 @@ ID3D11ShaderResourceView* Stage3GI::ExecuteBeforeTonemap(ID3D11DeviceContext* ct
     tex2->GetDesc(&td);
     tex2->Release();
 
-    if (td.SampleDesc.Count > 1 || td.Width < 1024 || td.Height < 576 ||
+    if (td.SampleDesc.Count > 1 || td.Width < 640 || td.Height < 360 ||
         td.Width != m_capW || td.Height != m_capH) {
         if (m_skipLogCount < 6u) {
             m_skipLogCount++;
@@ -1171,7 +1319,7 @@ ID3D11ShaderResourceView* Stage3GI::ExecuteBeforeTonemap(ID3D11DeviceContext* ct
         }
         return nullptr;
     }
-    if (!EnsureTargets(td.Width, td.Height)) return nullptr;
+    if (!EnsureTargets(td.Width, td.Height, cfg.s3PerfTier)) return nullptr;
 
     // Auto-invalidate temporal history if ETS2 paused/went to map UI or skipped > 4 frames!
     if (m_hasHistory && (frameIndex <= m_lastExecFrame || (frameIndex - m_lastExecFrame) > 4u)) {
@@ -1182,7 +1330,7 @@ ID3D11ShaderResourceView* Stage3GI::ExecuteBeforeTonemap(ID3D11DeviceContext* ct
     const uint32_t prevIdx = m_histIndex ^ 1u;
     const bool     hasHist = m_hasHistory;
 
-    MidFrameStateGuard guard(ctx);
+    MidFrameStateGuard guard(ctx, GetCachedContext1(ctx));
 
     ctx->IASetInputLayout(nullptr);
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -1198,23 +1346,26 @@ ID3D11ShaderResourceView* Stage3GI::ExecuteBeforeTonemap(ID3D11DeviceContext* ct
 
     ID3D11SamplerState* samps[2] = { m_linClamp, m_ptClamp };
     ctx->PSSetSamplers(0, 2, samps);
+    const bool useRoadViewInB2 = (m_cbLayout == 1) && m_roadViewCapturedThisFrame && (m_capturedRoadViewCB != nullptr);
     ID3D11Buffer* cbs[4] = {
         m_stage3CB,
         m_capturedComposeCB,
-        (m_worldCapturedThisFrame && m_capturedWorldCB) ? m_capturedWorldCB : m_dummyWorldCB,
+        m_worldCapturedThisFrame && m_capturedWorldCB ? m_capturedWorldCB :
+            (useRoadViewInB2 ? m_capturedRoadViewCB : m_dummyWorldCB),
         (m_hasCapturedCamPosCB && m_capturedCamPosCB) ? m_capturedCamPosCB : m_dummyCamPosCB
     };
     if (guard.ctx1) {
         UINT firstArr[4] = {
             0,
             m_capturedCBFirstConst,
-            m_worldCapturedThisFrame ? m_worldCBFirstConst : 0,
+            m_worldCapturedThisFrame ? m_worldCBFirstConst : (useRoadViewInB2 ? m_roadViewCBFirstConst : 0),
             (m_hasCapturedCamPosCB && m_capturedCamPosCB) ? m_camPosCBFirstConst : 0
         };
         UINT numArr[4]   = {
             16,
             (m_capturedCBNumConsts >= 16) ? m_capturedCBNumConsts : 4096,
-            m_worldCapturedThisFrame ? ((m_worldCBNumConsts >= 16) ? m_worldCBNumConsts : 4096) : 16,
+            m_worldCapturedThisFrame ? ((m_worldCBNumConsts >= 16) ? m_worldCBNumConsts : 4096) :
+                (useRoadViewInB2 ? ((m_roadViewCBNumConsts >= 16) ? m_roadViewCBNumConsts : 4096) : 16),
             (m_hasCapturedCamPosCB && m_capturedCamPosCB) ? ((m_camPosCBNumConsts >= 16) ? m_camPosCBNumConsts : 4096) : 16
         };
         guard.ctx1->PSSetConstantBuffers1(0, 4, cbs, firstArr, numArr);
@@ -1238,7 +1389,7 @@ ID3D11ShaderResourceView* Stage3GI::ExecuteBeforeTonemap(ID3D11DeviceContext* ct
     cb.atmoParams[0] = cfg.s3SSRRoadGloss;
     cb.atmoParams[1] = cfg.s3SkyVividness;
     cb.atmoParams[2] = (float)cfg.s3DebugView;
-    cb.atmoParams[3] = m_cbIsFogLayout ? 1.0f : 0.0f;
+    cb.atmoParams[3] = (float)m_cbLayout;
     cb.splitParams[0] = cfg.splitScreenCompare ? cfg.splitPosition : 0.0f;
     cb.splitParams[1] = (float)frameIndex;
     cb.splitParams[2] = cfg.s2Clearcoat;
@@ -1259,16 +1410,21 @@ ID3D11ShaderResourceView* Stage3GI::ExecuteBeforeTonemap(ID3D11DeviceContext* ct
     cb.cloudParams[1] = std::max(0.0f, std::min(1.60f, cfg.s3CloudShadows));
     cb.cloudParams[2] = std::max(0.15f, std::min(0.85f, cfg.s3CloudCoverage));
     cb.cloudParams[3] = (float)(GetTickCount64() - m_initTickMs) * 0.001f;
-    const bool useUE5Atmo = cfg.s3UseUE5Atmo && m_ue5ShadersOK && EnsureUE5StaticLUTs(ctx);
+    const bool skipUE5Night = (m_diagFrameCounter >= 4u && !m_liveHasSun && m_liveAvgLum < 0.025f && cfg.s3DebugView != 9);
+    const bool useUE5Atmo = cfg.s3UseUE5Atmo && m_ue5ShadersOK && !skipUE5Night && EnsureUE5StaticLUTs(ctx);
     const bool useVBGI    = cfg.s3UseVBGI && m_vbgiShadersOK && (m_ssgiRaw.uav != nullptr) && (m_bentNormal.uav != nullptr);
     cb.worldFlags[0]  = m_worldCapturedThisFrame ? 1.0f : 0.0f;
     cb.worldFlags[1]  = useUE5Atmo ? 1.0f : 0.0f;
     cb.worldFlags[2]  = useVBGI    ? 1.0f : 0.0f;
     cb.worldFlags[3]  = HasCapturedCamPosCB() ? 1.0f : 0.0f;
     cb.v20Params[0]   = std::max(0.0f, std::min(1.50f, cfg.s3DistanceShadows));
-    cb.v20Params[1]   = 0.0f;
-    cb.v20Params[2]   = 0.0f;
-    cb.v20Params[3]   = 0.0f;
+    cb.v20Params[1]   = useRoadViewInB2 ? 1.0f : 0.0f;
+    cb.v20Params[2]   = (m_externalJitterActive || m_ranPreAAPrevFrame) ? 1.0f : 0.0f;
+    cb.v20Params[3]   = m_camPosCapturedThisFrame ? 1.0f : 0.0f;
+    cb.jitterParams[0] = m_curJitX;
+    cb.jitterParams[1] = m_curJitY;
+    cb.jitterParams[2] = m_prevJitX;
+    cb.jitterParams[3] = m_prevJitY;
 
     auto uploadCB = [&](uint32_t srcW, uint32_t srcH, float stepParam = 1.0f) {
         cb.passSize[0]   = (float)srcW;
@@ -1311,6 +1467,11 @@ ID3D11ShaderResourceView* Stage3GI::ExecuteBeforeTonemap(ID3D11DeviceContext* ct
                 nt->GetDesc(&ntd);
                 if (ntd.Width == m_fullW && ntd.Height == m_fullH && ntd.SampleDesc.Count == 1) {
                     activeNormDepth = guard.srvs[12];
+                    if (activeNormDepth != m_capNormDepth) {
+                        activeNormDepth->AddRef();
+                        if (m_capNormDepth) m_capNormDepth->Release();
+                        m_capNormDepth = activeNormDepth;
+                    }
                 }
                 nt->Release();
             }
@@ -1329,6 +1490,7 @@ ID3D11ShaderResourceView* Stage3GI::ExecuteBeforeTonemap(ID3D11DeviceContext* ct
             D3D11_MAPPED_SUBRESOURCE dm{};
             if (SUCCEEDED(ctx->Map(m_diagStaging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &dm))) {
                 const float* p = (const float*)dm.pData;
+                m_liveAvgLum     = p[0];
                 m_liveHasSun     = (p[14] > 0.5f);
                 float clampedElev = std::max(-1.0f, std::min(1.0f, p[7]));
                 m_liveSunElevDeg = std::asinf(clampedElev) * 57.29578f;
@@ -1342,7 +1504,7 @@ ID3D11ShaderResourceView* Stage3GI::ExecuteBeforeTonemap(ID3D11DeviceContext* ct
                     m_loggedSunDiag = true;
                     m_lastLoggedMode = curMode;
                     m_diagLogCount++;
-                    Logger::Info("Stage3GI V18 Telemetry: frustumOK=%d avgLum=%.3f hasSun=%d rain=%.2f cabin=%.0f%% fogLayout=%.0f dualCB=%.0f sunDir=(%.3f,%.3f,%.3f) worldUp=(%.3f,%.3f,%.3f) elev=%.1fdeg",
+                    Logger::Info("Stage3GI V22.4 Telemetry: frustumOK=%d avgLum=%.3f hasSun=%d rain=%.2f cabin=%.0f%% cbLayout=%.0f dualCB=%.0f sunDir=(%.3f,%.3f,%.3f) worldUp=(%.3f,%.3f,%.3f) elev=%.1fdeg",
                                  (int)m_liveFrustumOK, p[0], (int)m_liveHasSun, m_liveRainLevel, m_liveCabinRatio * 100.0f,
                                  p[15], p[31], p[1], p[2], p[3], p[4], p[5], p[6], m_liveSunElevDeg);
                 }
@@ -1351,7 +1513,7 @@ ID3D11ShaderResourceView* Stage3GI::ExecuteBeforeTonemap(ID3D11DeviceContext* ct
             }
         }
 
-        setVP(8, 1);
+        setVP(12, 1);
         uploadCB(m_fullW, m_fullH);
         ctx->OMSetRenderTargets(1, &m_histMeta[curIdx].rtv, nullptr);
         ctx->PSSetShader(m_psComputeAvgLum, nullptr, 0);
@@ -1361,7 +1523,7 @@ ID3D11ShaderResourceView* Stage3GI::ExecuteBeforeTonemap(ID3D11DeviceContext* ct
         unbind();
 
         m_diagFrameCounter++;
-        if (m_diagStaging && !m_diagCopyPending && (m_diagFrameCounter == 1 || (m_diagFrameCounter % 30) == 0)) {
+        if (m_diagStaging && !m_diagCopyPending && (m_diagFrameCounter == 1 || (m_diagFrameCounter % 6) == 0)) {
             ctx->CopyResource(m_diagStaging, m_histMeta[curIdx].tex);
             m_diagCopyPending = true;
         }
@@ -1393,8 +1555,17 @@ ID3D11ShaderResourceView* Stage3GI::ExecuteBeforeTonemap(ID3D11DeviceContext* ct
     ctx->Draw(3, 0);
     unbind();
 
+    // Decide active passes up-front so we can skip unused Albedo downsample & Hi-Z pyramid!
+    const bool hasSunCap      = (m_cbLayout == 1) || m_worldCapturedThisFrame;
+    const bool runSoftShadows = (cfg.s3ContactShadows > 0.005f || cfg.s3DistanceShadows > 0.005f) && hasSunCap;
+    const bool runSSR         = (cfg.s3SSRIntensity > 0.005f) || (cfg.s3DebugView == 2);
+    const bool runGI          = (cfg.s3SSGIIntensity > 0.005f || cfg.s3SSGIOcclusion > 0.005f ||
+                                 runSoftShadows || cfg.s3DebugView != 0);
+    const bool needHalfAlbedo = runGI && (cfg.s3MultiBounce > 0.005f);
+    const bool needHiZ        = runSoftShadows || runSSR || (runGI && !useVBGI);
+
     // -------------------------------------------------------------------------
-    // PASS 1B & 1C: Half-Res Depth/Norm (-> m_histDepthNorm[curIdx]) + Albedo/Spec MRT
+    // PASS 1B & 1C: Half-Res Depth/Norm (-> m_histDepthNorm[curIdx]) + Optional Albedo/AO (R8G8B8A8_UNORM)
     // -------------------------------------------------------------------------
     setVP(m_halfW, m_halfH);
     uploadCB(m_halfW, m_halfH);
@@ -1404,7 +1575,7 @@ ID3D11ShaderResourceView* Stage3GI::ExecuteBeforeTonemap(ID3D11DeviceContext* ct
     ctx->Draw(3, 0);
     unbind();
 
-    {
+    if (needHalfAlbedo) {
         ctx->OMSetRenderTargets(1, &m_halfAlbedoAO.rtv, nullptr);
         ctx->PSSetShader(m_psDownsampleAlbSpec, nullptr, 0);
         ctx->PSSetShaderResources(7, 1, &m_capAlbedoAO);
@@ -1413,28 +1584,28 @@ ID3D11ShaderResourceView* Stage3GI::ExecuteBeforeTonemap(ID3D11DeviceContext* ct
     }
 
     // -------------------------------------------------------------------------
-    // PASS 1D: 2-Level Conservative Min-Distance Hi-Z Depth Pyramid (V16.2: dropped unused level 2!)
+    // PASS 1D: 2-Level Conservative Min-Distance Hi-Z Depth Pyramid (skipped when VBGI runs without shadows/SSR!)
     // -------------------------------------------------------------------------
-    ctx->PSSetShader(m_psBuildHiZ, nullptr, 0);
-    setVP(m_hiZDepth[0].w, m_hiZDepth[0].h);
-    uploadCB(m_halfW, m_halfH, 0.0f); // 0.0 = extract pos dist from DepthNorm
-    ctx->OMSetRenderTargets(1, &m_hiZDepth[0].rtv, nullptr);
-    ctx->PSSetShaderResources(0, 1, &m_histDepthNorm[curIdx].srv);
-    ctx->Draw(3, 0);
-    unbind();
+    if (needHiZ) {
+        ctx->PSSetShader(m_psBuildHiZ, nullptr, 0);
+        setVP(m_hiZDepth[0].w, m_hiZDepth[0].h);
+        uploadCB(m_halfW, m_halfH, 0.0f); // 0.0 = extract pos dist from DepthNorm
+        ctx->OMSetRenderTargets(1, &m_hiZDepth[0].rtv, nullptr);
+        ctx->PSSetShaderResources(0, 1, &m_histDepthNorm[curIdx].srv);
+        ctx->Draw(3, 0);
+        unbind();
 
-    setVP(m_hiZDepth[1].w, m_hiZDepth[1].h);
-    uploadCB(m_hiZDepth[0].w, m_hiZDepth[0].h, 1.0f); // 1.0 = min of R32_FLOAT
-    ctx->OMSetRenderTargets(1, &m_hiZDepth[1].rtv, nullptr);
-    ctx->PSSetShaderResources(0, 1, &m_hiZDepth[0].srv);
-    ctx->Draw(3, 0);
-    unbind();
+        setVP(m_hiZDepth[1].w, m_hiZDepth[1].h);
+        uploadCB(m_hiZDepth[0].w, m_hiZDepth[0].h, 1.0f); // 1.0 = min of R32_FLOAT
+        ctx->OMSetRenderTargets(1, &m_hiZDepth[1].rtv, nullptr);
+        ctx->PSSetShaderResources(0, 1, &m_hiZDepth[0].srv);
+        ctx->Draw(3, 0);
+        unbind();
+    }
 
     // -------------------------------------------------------------------------
     // PASS 2: V20.0 Dual-Scale Contact (10-Step) + Hi-Z Distance Screen Space Shadows (12-Step out to 360m!)
     // -------------------------------------------------------------------------
-    bool hasSunCap = m_cbIsFogLayout || m_worldCapturedThisFrame;
-    bool runSoftShadows = (cfg.s3ContactShadows > 0.005f || cfg.s3DistanceShadows > 0.005f) && hasSunCap;
     if (runSoftShadows) {
         setVP(m_halfW, m_halfH);
         uploadCB(m_halfW, m_halfH);
@@ -1492,8 +1663,10 @@ ID3D11ShaderResourceView* Stage3GI::ExecuteBeforeTonemap(ID3D11DeviceContext* ct
 
     // -------------------------------------------------------------------------
     // PASS 3 (V19): Intel XeGTAO Directional Bent Normals + Therrien 2023 32-Bit Visibility Bitmask GI (CS)
-    // Outputs BOTH finite-thickness multi-bounce GI (-> m_ssgiRaw) AND 3D Bent Normals (-> m_bentNormal)!
     // -------------------------------------------------------------------------
+    // PASS 3..5: XeGTAO Bent Normals + VBGI / ReSTIR SSPT + SVGF Temporal + A-Trous (skipped cleanly when GI/AO/Shadows all 0!)
+    // -------------------------------------------------------------------------
+    if (runGI) {
     if (useVBGI && m_vbgiCB) {
         VBGICBData vcb{};
         vcb.fullSize[0] = (float)m_fullW; vcb.fullSize[1] = (float)m_fullH;
@@ -1506,7 +1679,7 @@ ID3D11ShaderResourceView* Stage3GI::ExecuteBeforeTonemap(ID3D11DeviceContext* ct
         vcb.params[3]   = hasHist ? 1.0f : 0.0f;
         vcb.flags[0]    = 0.14f; // 14cm cabin finite thickness (steering wheel/buttons/seams!)
         vcb.flags[1]    = 1.35f; // 1.35m exterior finite thickness (zero thin-pole/guardrail halos!)
-        vcb.flags[2]    = m_cbIsFogLayout ? 1.0f : 0.0f;
+        vcb.flags[2]    = (float)m_cbLayout;
         D3D11_MAPPED_SUBRESOURCE vms{};
         if (SUCCEEDED(ctx->Map(m_vbgiCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &vms))) {
             std::memcpy(vms.pData, &vcb, sizeof(vcb));
@@ -1528,7 +1701,7 @@ ID3D11ShaderResourceView* Stage3GI::ExecuteBeforeTonemap(ID3D11DeviceContext* ct
             m_halfHDR[0].srv,                          // t1
             m_halfHDR[1].srv,                          // t2
             m_halfHDR[2].srv,                          // t3
-            m_halfAlbedoAO.srv,                        // t4
+            needHalfAlbedo ? m_halfAlbedoAO.srv : m_dummySRV, // t4
             hasHist ? m_ssgiDenoised.srv : m_dummySRV  // t5 (multi-bounce prev converged GI!)
         };
         ID3D11UnorderedAccessView* vbUAVs[2] = { m_ssgiRaw.uav, m_bentNormalRaw.uav };
@@ -1559,7 +1732,7 @@ ID3D11ShaderResourceView* Stage3GI::ExecuteBeforeTonemap(ID3D11DeviceContext* ct
             safeEnv,                                // t4
             nullptr,                                // t5
             nullptr,                                // t6
-            m_halfAlbedoAO.srv,                     // t7 (energy-conserving hit albedo!)
+            needHalfAlbedo ? m_halfAlbedoAO.srv : m_dummySRV, // t7
             safePacked,                             // t8 (uint4 safe dummy)
             m_histMeta[curIdx].srv,                 // t9
             hasHist ? m_ssgiDenoised.srv : m_dummySRV, // t10 (multi-bounce prev converged GI!)
@@ -1607,37 +1780,47 @@ ID3D11ShaderResourceView* Stage3GI::ExecuteBeforeTonemap(ID3D11DeviceContext* ct
     }
 
     // -------------------------------------------------------------------------
-    // PASS 5: 2-Level SVGF Variance-Guided Edge-Stopping A-Trous Wavelet Filter (step = 1, 3)
-    // Combined with PASS 4's 5x5 ReSTIR reuse, 2 levels give identical smoothness 33% faster!
-    // m_histGI[curIdx] -> m_ssgiTemp (1) -> m_ssgiDenoised (3)
+    // PASS 5: SVGF Variance-Guided Edge-Stopping A-Trous Wavelet Filter
+    // V22.0 Perf Tier: Tier 0 = full 2-level (step=1,3); Tier 1/2 = fast 1-level (step=2, ~30% faster GI!)
     // -------------------------------------------------------------------------
     {
         setVP(m_halfW, m_halfH);
         ctx->PSSetShader(m_psSVGFATrous, nullptr, 0);
 
-        // Level 1: step = 1
-        uploadCB(m_halfW, m_halfH, 1.0f);
-        ctx->OMSetRenderTargets(1, &m_ssgiTemp.rtv, nullptr);
-        ctx->PSSetShaderResources(0, 1, &m_histGI[curIdx].srv);
-        ctx->PSSetShaderResources(1, 1, &m_histDepthNorm[curIdx].srv);
-        ctx->PSSetShaderResources(13, 1, &m_histMoments[curIdx].srv);
-        ctx->Draw(3, 0);
-        unbind();
+        if (m_activePerfTier <= 0 && m_ssgiTemp.rtv) {
+            // Level 1: step = 1
+            uploadCB(m_halfW, m_halfH, 1.0f);
+            ctx->OMSetRenderTargets(1, &m_ssgiTemp.rtv, nullptr);
+            ctx->PSSetShaderResources(0, 1, &m_histGI[curIdx].srv);
+            ctx->PSSetShaderResources(1, 1, &m_histDepthNorm[curIdx].srv);
+            ctx->PSSetShaderResources(13, 1, &m_histMoments[curIdx].srv);
+            ctx->Draw(3, 0);
+            unbind();
 
-        // Level 2: step = 3 -> final converged m_ssgiDenoised!
-        uploadCB(m_halfW, m_halfH, 3.0f);
-        ctx->OMSetRenderTargets(1, &m_ssgiDenoised.rtv, nullptr);
-        ctx->PSSetShaderResources(0, 1, &m_ssgiTemp.srv);
-        ctx->PSSetShaderResources(1, 1, &m_histDepthNorm[curIdx].srv);
-        ctx->PSSetShaderResources(13, 1, &m_histMoments[curIdx].srv);
-        ctx->Draw(3, 0);
-        unbind();
+            // Level 2: step = 3 -> final converged m_ssgiDenoised!
+            uploadCB(m_halfW, m_halfH, 3.0f);
+            ctx->OMSetRenderTargets(1, &m_ssgiDenoised.rtv, nullptr);
+            ctx->PSSetShaderResources(0, 1, &m_ssgiTemp.srv);
+            ctx->PSSetShaderResources(1, 1, &m_histDepthNorm[curIdx].srv);
+            ctx->PSSetShaderResources(13, 1, &m_histMoments[curIdx].srv);
+            ctx->Draw(3, 0);
+            unbind();
+        } else {
+            // V22.0 Balanced / Esports: Single-level step = 2 (combined with Pass 4 5x5 ReSTIR reuse!)
+            uploadCB(m_halfW, m_halfH, 2.0f);
+            ctx->OMSetRenderTargets(1, &m_ssgiDenoised.rtv, nullptr);
+            ctx->PSSetShaderResources(0, 1, &m_histGI[curIdx].srv);
+            ctx->PSSetShaderResources(1, 1, &m_histDepthNorm[curIdx].srv);
+            ctx->PSSetShaderResources(13, 1, &m_histMoments[curIdx].srv);
+            ctx->Draw(3, 0);
+            unbind();
+        }
     }
+    } // end if (runGI)
 
     // -------------------------------------------------------------------------
     // PASS 6: Hi-Z GGX Reflections -> SVGF Temporal -> Fast 5-Tap Polish (skip cleanly if SSR == 0!)
     // -------------------------------------------------------------------------
-    bool runSSR = (cfg.s3SSRIntensity > 0.005f) || (cfg.s3DebugView == 2);
     if (runSSR) {
         setVP(m_halfW, m_halfH);
         uploadCB(m_halfW, m_halfH);
@@ -1682,27 +1865,40 @@ ID3D11ShaderResourceView* Stage3GI::ExecuteBeforeTonemap(ID3D11DeviceContext* ct
         ctx->Draw(3, 0);
         unbind();
 
-        // 6C: Sharp 5-Tap Edge-Stopping Spatial Polish H + V -> m_ssrDenoised
-        ctx->OMSetRenderTargets(1, &m_ssrTemp.rtv, nullptr);
-        ctx->PSSetShader(m_psDenoiseH, nullptr, 0);
-        ID3D11ShaderResourceView* srvsH[2] = { m_histRefl[curIdx].srv, m_histDepthNorm[curIdx].srv };
-        ctx->PSSetShaderResources(0, 2, srvsH);
-        ctx->Draw(3, 0);
-        unbind();
+        // 6C: Sharp 5-Tap Edge-Stopping Spatial Polish -> m_ssrDenoised
+        // V22.0 Perf Tier: Full H+V on Tier 0 or rainy weather; fast single-pass H polish on dry Tier 1/2!
+        const bool needVerticalSSR = (m_activePerfTier <= 0) || (m_liveRainLevel > 0.02f) || (cfg.s3DebugView == 2);
+        if (needVerticalSSR) {
+            ctx->OMSetRenderTargets(1, &m_ssrTemp.rtv, nullptr);
+            ctx->PSSetShader(m_psDenoiseH, nullptr, 0);
+            ID3D11ShaderResourceView* srvsH[2] = { m_histRefl[curIdx].srv, m_histDepthNorm[curIdx].srv };
+            ctx->PSSetShaderResources(0, 2, srvsH);
+            ctx->Draw(3, 0);
+            unbind();
 
-        ctx->OMSetRenderTargets(1, &m_ssrDenoised.rtv, nullptr);
-        ctx->PSSetShader(m_psDenoiseV, nullptr, 0);
-        ID3D11ShaderResourceView* srvsV[2] = { m_ssrTemp.srv, m_histDepthNorm[curIdx].srv };
-        ctx->PSSetShaderResources(0, 2, srvsV);
-        ctx->Draw(3, 0);
-        unbind();
+            ctx->OMSetRenderTargets(1, &m_ssrDenoised.rtv, nullptr);
+            ctx->PSSetShader(m_psDenoiseV, nullptr, 0);
+            ID3D11ShaderResourceView* srvsV[2] = { m_ssrTemp.srv, m_histDepthNorm[curIdx].srv };
+            ctx->PSSetShaderResources(0, 2, srvsV);
+            ctx->Draw(3, 0);
+            unbind();
+        } else {
+            ctx->OMSetRenderTargets(1, &m_ssrDenoised.rtv, nullptr);
+            ctx->PSSetShader(m_psDenoiseH, nullptr, 0);
+            ID3D11ShaderResourceView* srvsH[2] = { m_histRefl[curIdx].srv, m_histDepthNorm[curIdx].srv };
+            ctx->PSSetShaderResources(0, 2, srvsH);
+            ctx->Draw(3, 0);
+            unbind();
+        }
     }
 
     // -------------------------------------------------------------------------
-    // PASS 7: 1/4-Res Real-Time Volumetric Sun Shafts (CPU-skipped on rainy/backlit/disabled frames!)
+    // PASS 7: 1/4-Res Real-Time Volumetric Sun Shafts (CPU-skipped on rainy/backlit/Esports-tier frames!)
     // -------------------------------------------------------------------------
+    const float sunFwdMin = (m_activePerfTier >= 1) ? -0.22f : -0.35f;
     bool runGodRays = (cfg.s3GodRays > 0.005f) && hasSunCap &&
-                      (m_diagFrameCounter < 4 || (m_liveHasSun && m_liveSunForward > -0.35f) || cfg.s3DebugView == 5);
+                      ((m_activePerfTier < 2 && (m_diagFrameCounter < 4 || (m_liveHasSun && m_liveSunForward > sunFwdMin))) ||
+                       cfg.s3DebugView == 5);
     if (runGodRays) {
         setVP(m_godRays.w, m_godRays.h);
         uploadCB(m_godRays.w, m_godRays.h);
@@ -1728,8 +1924,6 @@ ID3D11ShaderResourceView* Stage3GI::ExecuteBeforeTonemap(ID3D11DeviceContext* ct
         unbind();
     }
 
-    // PASS 7B skipped in V16.2: 100% original ETS2 skybox texture preserved!
-
     // -------------------------------------------------------------------------
     // PASS 8: Full-Res Exposure-Invariant Linear HDR Composite -> m_hdrEnhanced!
     // -------------------------------------------------------------------------
@@ -1739,21 +1933,21 @@ ID3D11ShaderResourceView* Stage3GI::ExecuteBeforeTonemap(ID3D11DeviceContext* ct
         ctx->OMSetRenderTargets(1, &m_hdrEnhanced.rtv, nullptr);
         ctx->PSSetShader(m_psCompositeHDR, nullptr, 0);
         ID3D11ShaderResourceView* srvs[17] = {
-            origHdrSRV,                                   // t0
-            m_histDepthNorm[curIdx].srv,                  // t1
-            m_ssgiDenoised.srv,                           // t2 (converged SVGF VBGI multi-bounce GI!)
-            runSSR ? m_ssrDenoised.srv : m_dummySRV,      // t3 (converged SVGF GGX + 2.55x wet SSR!)
-            safeEnv,                                      // t4
-            activeNormDepth,                              // t5
-            m_capSpecGloss,                               // t6
-            m_capAlbedoAO,                                // t7
-            safePacked,                                   // t8
-            m_histMeta[curIdx].srv,                       // t9
-            m_halfHDR[2].srv,                             // t10
-            runGodRays ? m_godRays.srv : m_dummySRV,      // t11
-            m_histMoments[curIdx].srv,                    // t12 (.a=softShadow, .b=histLen/32, .rg=moments)
-            useVBGI    ? m_bentNormal.srv      : m_dummySRV,   // t13 (V19 Intel XeGTAO Bent Normals + Finite AO!)
-            useUE5Atmo ? m_ue5SkyView.srv      : m_dummySRV,   // t14 (V19 UE5 Hillaire 192x108 Sky-View LUT!)
+            origHdrSRV,                                        // t0
+            m_histDepthNorm[curIdx].srv,                       // t1
+            runGI ? m_ssgiDenoised.srv : m_dummySRV,           // t2 (converged SVGF VBGI multi-bounce GI!)
+            runSSR ? m_ssrDenoised.srv : m_dummySRV,           // t3 (converged SVGF GGX + 2.55x wet SSR!)
+            safeEnv,                                           // t4
+            activeNormDepth,                                   // t5
+            m_capSpecGloss,                                    // t6
+            m_capAlbedoAO,                                     // t7
+            safePacked,                                        // t8
+            m_histMeta[curIdx].srv,                            // t9
+            m_halfHDR[2].srv,                                  // t10
+            runGodRays ? m_godRays.srv : m_dummySRV,           // t11
+            runGI ? m_histMoments[curIdx].srv : m_dummySRV,    // t12 (.a=softShadow, .b=histLen/32, .rg=moments)
+            (runGI && useVBGI) ? m_bentNormal.srv : m_dummySRV,// t13 (V19 Intel XeGTAO Bent Normals + Finite AO!)
+            useUE5Atmo ? m_ue5SkyView.srv : m_dummySRV,        // t14 (V19 UE5 Hillaire 192x108 Sky-View LUT!)
             m_dummySRV,                                        // t15
             useUE5Atmo ? m_ue5AerialVolume.srv : m_dummy3DSRV  // t16 (V19 UE5 Hillaire 32^3 3D Aerial Volume LUT!)
         };
@@ -1763,10 +1957,11 @@ ID3D11ShaderResourceView* Stage3GI::ExecuteBeforeTonemap(ID3D11DeviceContext* ct
     }
 
     // Flip double-buffered SVGF history index for next frame!
-    m_hasHistory    = true;
-    m_histIndex     = prevIdx;
-    m_lastExecFrame = frameIndex;
-    m_ranThisFrame  = true;
+    m_hasPrevMetaFrame = hasHist;
+    m_hasHistory       = true;
+    m_histIndex        = prevIdx;
+    m_lastExecFrame    = frameIndex;
+    m_ranThisFrame     = true;
     return m_hdrEnhanced.srv;
 }
 

@@ -97,9 +97,28 @@ float4 main(PSIn i) : SV_Target {
     float3 worldN = normalize(ViewToWorld(viewN));
     float3 worldR = normalize(ViewToWorld(reflect(viewDir, viewN)));
 
-    float3 albedo = pow(max(rawAlbedo, 1e-4), pAlbedoExp);
-    float greenExcess = saturate((albedo.g - max(albedo.r, albedo.b)) * 3.0);
-    albedo *= lerp(float3(1.0, 1.0, 1.0), float3(0.92, 0.90, 0.96), greenExcess * pFoliageNat);
+    float3 albedo      = pow(max(rawAlbedo, 1e-4), pAlbedoExp);
+    float  albedoLum   = Luma(albedo);
+    float  noRgbe      = (packed.x == 0u && (packed.y & 0x1Fu) == 0u) ? 1.0 : 0.0;
+    float  greenExcess = saturate((albedo.g - max(albedo.r, albedo.b)) * 3.0);
+    albedo *= lerp(float3(1.0, 1.0, 1.0), float3(0.92, 0.90, 0.96), greenExcess * pFoliageNat * noRgbe);
+
+    // V21.3 White-Leaf Root Fix in mirrors & non-planar compose (same noRgbe + hardware trans7 leafMeta + roadLike guard!)
+    float  cMaxA      = max(albedo.r, max(albedo.g, albedo.b));
+    float  cMinA      = min(albedo.r, min(albedo.g, albedo.b));
+    float  relChromaA = (cMaxA - cMinA) / max(cMaxA, 1e-4);
+    float  normGreenA = albedo.g / max(albedo.r + albedo.b, 1e-4);
+    float  leafTint   = max(smoothstep(0.006, 0.038, albedo.g - albedo.b),
+                            0.85 * smoothstep(0.68, 0.88, normGreenA));
+    float  leafLumG   = 1.0 - smoothstep(0.85, 1.15, albedoLum);
+    float  leafGlossG = 1.0 - smoothstep(62.0, 78.0, shininess);
+    float  leafMeta   = ((packed.w & 0x7Fu) != 0u) ? 1.0 : 0.0;
+    float  roadLike   = saturate(smoothstep(0.50, 0.75, worldN.y)
+                        * (1.0 - smoothstep(0.14, 0.30, relChromaA))
+                        * (1.0 - smoothstep(0.34, 0.46, albedoLum)) * 1.40) * (1.0 - leafMeta);
+    float  leafDark   = saturate((albedo.g - albedo.b) * 2.5) * smoothstep(0.0, 0.14, albedo.g - albedo.r * 0.72)
+                      * (1.0 - smoothstep(0.14, 0.28, albedoLum));
+    float  foliageSpecMask = saturate(max(leafMeta, max(max(greenExcess * leafGlossG, leafTint * leafLumG * leafGlossG), leafDark) * (1.0 - roadLike))) * noRgbe;
 
     float ambLum    = Luma(cb0[2].xyz);
     float dayFactor = smoothstep(0.055, 0.220, ambLum);
@@ -125,10 +144,11 @@ float4 main(PSIn i) : SV_Target {
 
     float envMax   = max(ambLum * 45.0, 20.0);
     float3 envSpec = min(g_envCube.SampleLevel(s0, worldR, roughness * 5.8).rgb, envMax);
-    float3 pbrSpecIBL = envSpec * F_pbr * saturate((1.0 - roughness) * 1.15) * saturate(bakedAO * 1.15) * (pSpecIBL * 0.90);
+    float3 pbrSpecIBL = envSpec * F_pbr * saturate((1.0 - roughness) * 1.15) * saturate(bakedAO * 1.15) * (pSpecIBL * 0.90)
+                      * (1.0 - foliageSpecMask);
 
     float3 finalColor = albedo * (directDiffPBR * kD + liveSkyAmbient * coloredAO * kD)
-                      + specColor * directSpecPBR
+                      + specColor * directSpecPBR * lerp(1.0, 0.30, foliageSpecMask)
                       + pbrSpecIBL
                       + emissive * emissiveOcc;
 
@@ -144,13 +164,13 @@ float4 main(PSIn i) : SV_Target {
         float wetFres     = min(fresnelDielectric, 0.68);
 
         float3 wetLit = wetAlbedo * (directDiffPBR + liveSkyAmbient * coloredAO) * (1.0 - wetFres)
-                      + directSpecPBR * wetSpecCol * (wetSpecGain * wetFres)
+                      + directSpecPBR * wetSpecCol * (wetSpecGain * wetFres) * lerp(1.0, 0.30, foliageSpecMask)
                       + pbrSpecIBL * 1.50
                       + emissive * emissiveOcc;
-        finalColor = lerp(finalColor, wetLit, saturate(globalRain * 5.0) * wetness);
+        finalColor = lerp(finalColor, wetLit, saturate(globalRain * 5.0) * wetness * (1.0 - foliageSpecMask));
     }
 
-    float reflStrength = saturate(dot(specColor, float3(0.3, 0.3, 0.3)) + 0.10) * wetness;
+    float reflStrength = saturate(dot(specColor, float3(0.3, 0.3, 0.3)) + 0.10) * wetness * lerp(1.0, 0.05, foliageSpecMask);
     if (reflStrength > 0.0) {
         float3 cubeCol = g_envCube.SampleLevel(s0, worldR, 0.4).rgb;
         finalColor += cubeCol * (reflStrength * fresnelDielectric * cb0[8].x);

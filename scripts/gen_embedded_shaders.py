@@ -10,14 +10,12 @@ ov_out_path = os.path.join(root, "src", "embedded_overrides.h")
 
 files = [
     ("kEmbedded_common_hlsl", "common.hlsl"),
-    ("kEmbedded_pbr_ibl_precompute_hlsl", "pbr_ibl_precompute.hlsl"),
-    ("kEmbedded_gtao_hlsl", "gtao.hlsl"),
-    ("kEmbedded_lighting_ibl_hlsl", "lighting_ibl.hlsl"),
     ("kEmbedded_hdr_bloom_tonemap_hlsl", "hdr_bloom_tonemap.hlsl"),
     ("kEmbedded_aa_cas_hlsl", "aa_cas.hlsl"),
     ("kEmbedded_stage3_gi_ssr_hlsl", "stage3_gi_ssr.hlsl"),
     ("kEmbedded_ue5_atmosphere_hlsl", "ue5_atmosphere.hlsl"),
     ("kEmbedded_xegtao_vbgi_hlsl", "xegtao_vbgi.hlsl"),
+    ("kEmbedded_dlss_mv_rcas_hlsl", "dlss_mv_rcas.hlsl"),
 ]
 
 build_filetime = int((time.time() + 11644473600.0) * 10000000.0)

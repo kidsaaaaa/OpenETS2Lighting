@@ -84,16 +84,17 @@ float4 main(PSIn i) : SV_Target {
         return float4(max(vanillaCol, 0.0), 1.0);
     }
 
-    // V20.3: Protect vivid green highway signs (albedoLum > 0.14 & nighttime!) from daytime grass-olive correction
+    // V21.3: Guard leafMask albedo shift with noRgbe so sunny RGBE green highway signs/truckpaint stay 100% pure!
     float3 vanillaAmb  = cb0[2].xyz;
     float  ambLum      = Luma(vanillaAmb);
     float  dayFactor   = smoothstep(0.055, 0.220, ambLum);
     float3 albedo      = pow(max(rawAlbedo, 1e-4), pAlbedoExp);
     float  albedoLum   = Luma(albedo);
+    float  noRgbe      = (packed.x == 0u && (packed.y & 0x1Fu) == 0u) ? 1.0 : 0.0;
     float  leafMask    = saturate((albedo.g - albedo.b) * 2.5) * smoothstep(0.0, 0.14, albedo.g - albedo.r * 0.72)
                        * (1.0 - smoothstep(0.14, 0.28, albedoLum)) * dayFactor;
     float3 earthyLeaf  = lerp(albedoLum.xxx, albedo, 0.70) * float3(0.84, 0.90, 0.74);
-    albedo = lerp(albedo, earthyLeaf, leafMask * saturate(pFoliageNat));
+    albedo = lerp(albedo, earthyLeaf, leafMask * saturate(pFoliageNat) * noRgbe);
 
     // V17 True Neutral 6000K Daylight Key-to-Fill (ZERO fake warm-yellow filter; clean crisp outdoor sunlight!)
 

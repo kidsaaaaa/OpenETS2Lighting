@@ -2,8 +2,8 @@
 #include "logger.h"
 #include "config.h"
 #include "shader_tracker.h"
-#include "depth_capture.h"
 #include "stage3_gi.h"
+#include "dlss_engine.h"
 #include "dxr_engine.h"
 #include "render_pipeline.h"
 #include "overlay_ui.h"
@@ -12,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <vector>
 #include <windows.h>
 
 namespace ol {
@@ -21,8 +22,8 @@ namespace {
 std::wstring g_dllDir;
 LightingConfig g_config;
 ShaderTracker g_tracker;
-DepthCapture g_depthCap;
 Stage3GI g_stage3GI;
+DlssEngine g_dlssEngine;
 DxrEngine g_dxrEngine;
 RenderPipeline g_pipeline;
 OverlayUI g_overlay;
@@ -37,6 +38,7 @@ bool g_pipelineReady = false;
 IDXGISwapChain* g_mainSwapChain = nullptr;
 ID3D11Device* g_device = nullptr;
 ID3D11DeviceContext* g_context = nullptr;
+ID3D11DeviceContext1* g_context1 = nullptr;
 ID3D11RenderTargetView* g_bbRTV = nullptr;
 HWND g_hwnd = nullptr;
 
@@ -45,6 +47,7 @@ bool g_injectedThisFrame = false;
 std::chrono::steady_clock::time_point g_lastFrameTime;
 std::chrono::steady_clock::time_point g_startTime = std::chrono::steady_clock::now();
 float g_smoothedFps = 60.0f;
+float g_lastFrameDt = 1.0f / 60.0f;
 
 thread_local bool g_inInternalCall = false;
 
@@ -58,13 +61,17 @@ using PFN_CreateInputLayout = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const D
 using PFN_CreateVertexShader = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const void*, SIZE_T, ID3D11ClassLinkage*, ID3D11VertexShader**);
 using PFN_CreatePixelShader = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const void*, SIZE_T, ID3D11ClassLinkage*, ID3D11PixelShader**);
 using PFN_PSSetShader = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11PixelShader*, ID3D11ClassInstance* const*, UINT);
+using PFN_PSSetSamplers = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, ID3D11SamplerState* const*);
 using PFN_OMSetRenderTargets = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, ID3D11RenderTargetView* const*, ID3D11DepthStencilView*);
+using PFN_RSSetViewports = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, const D3D11_VIEWPORT*);
 using PFN_DrawIndexed = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, INT);
 using PFN_Draw = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT);
 using PFN_Map = HRESULT(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT, D3D11_MAP, UINT, D3D11_MAPPED_SUBRESOURCE*);
 using PFN_UpdateSubresource = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT, const D3D11_BOX*, const void*, UINT, UINT);
 using PFN_UpdateSubresource1 = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext1*, ID3D11Resource*, UINT, const D3D11_BOX*, const void*, UINT, UINT, UINT);
 using PFN_DiscardResource = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext1*, ID3D11Resource*);
+using PFN_DiscardView = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext1*, ID3D11View*);
+using PFN_DiscardView1 = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext1*, ID3D11View*, const D3D11_RECT*, UINT);
 using PFN_DrawIndexedInstanced = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, UINT, INT, UINT);
 using PFN_ClearDepthStencilView = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11DepthStencilView*, UINT, FLOAT, UINT8);
 
@@ -77,20 +84,114 @@ PFN_CreateInputLayout oCreateInputLayout = nullptr;
 PFN_CreateVertexShader oCreateVertexShader = nullptr;
 PFN_CreatePixelShader oCreatePixelShader = nullptr;
 PFN_PSSetShader oPSSetShader = nullptr;
+PFN_PSSetSamplers oPSSetSamplers = nullptr;
 PFN_OMSetRenderTargets oOMSetRenderTargets = nullptr;
+PFN_RSSetViewports oRSSetViewports = nullptr;
 PFN_DrawIndexed oDrawIndexed = nullptr;
 PFN_Draw oDraw = nullptr;
 PFN_Map oMap = nullptr;
 PFN_UpdateSubresource oUpdateSubresource = nullptr;
 PFN_UpdateSubresource1 oUpdateSubresource1 = nullptr;
 PFN_DiscardResource oDiscardResource = nullptr;
+PFN_DiscardView oDiscardView = nullptr;
+PFN_DiscardView1 oDiscardView1 = nullptr;
 PFN_DrawIndexedInstanced oDrawIndexedInstanced = nullptr;
 PFN_ClearDepthStencilView oClearDepthStencilView = nullptr;
 
-// Cached currently bound DSV & Main 3D G-Buffer / Tonemap pass state (updated only ~30x/frame in OMSetRenderTargets!)
-ID3D11DepthStencilView* g_cachedBoundDSV = nullptr;
+// Main 3D G-Buffer / Tonemap / Backbuffer / DLSS Viewport Jitter & Negative Mip LOD Bias state (render-thread only)
 bool g_isMainGBufferBound = false;
 bool g_isTonemapTargetBound = false;
+bool g_isBackbufferBound = false;
+void* g_bbTexPtr = nullptr;
+uint32_t g_bbW = 0, g_bbH = 0;
+DXGI_FORMAT g_bbFmt = DXGI_FORMAT_UNKNOWN;
+void* g_sceneDepthTexPtr = nullptr;
+uint32_t g_sceneRenderW = 0, g_sceneRenderH = 0;
+uint32_t g_prevMainRenderW = 0, g_prevMainRenderH = 0;
+int g_smallerGbufFrames = 0;
+bool g_sawMainGBufThisFrame = false;
+bool g_isMainGBufferJitterPass = false;
+bool g_isMainSceneJitterPass = false;
+bool g_jitterAppliedThisFrame = false;
+bool g_dlssFinalBlitAttempted = false;
+D3D11_VIEWPORT g_gameVPs[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+UINT g_gameVPCount = 0;
+bool g_vpCurrentlyShifted = false;
+float g_vpCurShiftX = 0.0f, g_vpCurShiftY = 0.0f;
+
+// V22.4 Official NVIDIA DLSS/TAAU Negative Texture Mip LOD Bias Sampler Cache (render-thread only, zero-cost at 100% scale!)
+struct BiasedSamplerEntry {
+    ID3D11SamplerState* orig = nullptr;
+    ID3D11SamplerState* biased = nullptr;
+    bool eligible = false;
+};
+std::vector<BiasedSamplerEntry> g_samplerBiasCache;
+float g_activeMipLodBias = 0.0f;
+float g_cachedMipLodBias = 0.0f;
+bool  g_loggedMipBias = false;
+
+void ClearBiasedSamplerCache() {
+    for (auto& e : g_samplerBiasCache) {
+        if (e.biased) {
+            e.biased->Release();
+            e.biased = nullptr;
+        }
+    }
+    g_samplerBiasCache.clear();
+    g_cachedMipLodBias = 0.0f;
+}
+
+bool IsMipBiasEligibleFilter(D3D11_FILTER f) {
+    return f == D3D11_FILTER_MIN_MAG_MIP_LINEAR ||
+           f == D3D11_FILTER_ANISOTROPIC ||
+           f == D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT ||
+           f == D3D11_FILTER_MIN_LINEAR_MAG_POINT_MIP_LINEAR;
+}
+
+ID3D11SamplerState* GetOrCreateBiasedSampler(ID3D11SamplerState* orig, float bias) {
+    if (!orig || !g_device || bias >= -0.05f) return orig;
+    if (std::fabs(bias - g_cachedMipLodBias) > 0.01f || g_samplerBiasCache.size() > 256) {
+        ClearBiasedSamplerCache();
+        g_cachedMipLodBias = bias;
+    }
+    for (const auto& e : g_samplerBiasCache) {
+        if (e.orig == orig) {
+            return (e.eligible && e.biased) ? e.biased : orig;
+        }
+    }
+    D3D11_SAMPLER_DESC sd{};
+    orig->GetDesc(&sd);
+    BiasedSamplerEntry entry{};
+    entry.orig = orig;
+    entry.eligible = IsMipBiasEligibleFilter(sd.Filter) && (sd.MaxLOD > 0.0f);
+    if (entry.eligible) {
+        sd.MipLODBias = std::max(-4.0f, std::min(0.0f, sd.MipLODBias + bias));
+        g_inInternalCall = true;
+        if (FAILED(g_device->CreateSamplerState(&sd, &entry.biased))) {
+            entry.biased = nullptr;
+            entry.eligible = false;
+        }
+        g_inInternalCall = false;
+    }
+    g_samplerBiasCache.push_back(entry);
+    if (entry.eligible && entry.biased && !g_loggedMipBias) {
+        g_loggedMipBias = true;
+        Logger::Info("DlssEngine V22.4: Texture Negative Mip LOD Bias ACTIVE (bias=%.3f for %ux%u -> %ux%u) — razor-sharp upscaled road/sign/dashboard textures!",
+                     bias, g_dlssEngine.GetRenderW(), g_dlssEngine.GetRenderH(), g_dlssEngine.GetOutW(), g_dlssEngine.GetOutH());
+    }
+    return (entry.eligible && entry.biased) ? entry.biased : orig;
+}
+
+bool IsMainWindowFocused() {
+    if (!g_hwnd) return true;
+    HWND fg = GetForegroundWindow();
+    if (!fg) return false;
+    if (fg == g_hwnd) return true;
+    DWORD pidGame = 0, pidFg = 0;
+    GetWindowThreadProcessId(g_hwnd, &pidGame);
+    GetWindowThreadProcessId(fg, &pidFg);
+    return (pidGame != 0 && pidGame == pidFg);
+}
 
 // Stage-2/3 Real-Time Native Shader Parameter Buffer (bound to register(b13) on all ETS2 overrides!)
 struct alignas(16) Stage2Constants {
@@ -105,24 +206,194 @@ struct alignas(16) Stage2Constants {
 };
 ID3D11Buffer* g_stage2CB = nullptr;
 bool g_loggedPreAAInject = false;
+bool g_jrdevoDetected = false;
+bool g_jrdevoCheckedLate = false;
+
+bool DetectExternalDLAAProxy(const std::wstring& /*dllDir*/) {
+    // V22.0: Our own dxgi.dll now loads nvngx_dlss.dll directly!
+    // Only detect an external non-System32 dinput8.dll (e.g., JRDevo standalone proxy) so we yield cleanly if left on disk.
+    if (HMODULE hDi = GetModuleHandleW(L"dinput8.dll")) {
+        if (GetProcAddress(hDi, "OpenETS2_BootstrapMarker") == nullptr) {
+            wchar_t path[MAX_PATH] = {};
+            if (GetModuleFileNameW(hDi, path, MAX_PATH) > 0) {
+                std::wstring low(path);
+                for (auto& ch : low) ch = (wchar_t)towlower(ch);
+                if (low.find(L"\\system32\\") == std::wstring::npos &&
+                    low.find(L"\\syswow64\\") == std::wstring::npos) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+void UpdateJRDevoCoopState() {
+    bool found = DetectExternalDLAAProxy(g_dllDir);
+    if (found && !g_jrdevoDetected) {
+        g_jrdevoDetected = true;
+        g_activeMipLodBias = 0.0f;
+        g_dlssEngine.Shutdown();
+        g_overlay.SetJRDevoCoop(true);
+        g_stage3GI.SetExternalJitterActive(true);
+        Logger::Warn("V22.4: External dinput8.dll (JRDevo standalone proxy) detected — shut down built-in DLSS to prevent double-NGX conflict! Remove dinput8.dll (keep nvngx_dlss.dll) to enable V22.4 single-DLL fusion.");
+    }
+}
+
+bool ShouldApplyDlssJitter() {
+    if (g_jrdevoDetected || !g_dlssEngine.IsJitterActive(g_config)) return false;
+    if (g_stage3GI.RanPreAAPrevFrame()) return false; // Game native TAA already jitters!
+    if (g_sceneRenderW < 640 || g_sceneRenderH < 360 || g_bbW < 640 || g_bbH < 360) return false;
+    if (g_sceneRenderW > g_bbW || g_sceneRenderH > g_bbH) return false; // Scaling > 100%: DLSS cannot downscale
+    return true;
+}
+
+void ReconcileDlssViewports(ID3D11DeviceContext* ctx, bool gameJustSet, bool forceUnshift = false) {
+    if (!ctx || !oRSSetViewports || g_gameVPCount == 0) return;
+    const bool wantShift = !forceUnshift && g_isMainSceneJitterPass && ShouldApplyDlssJitter() &&
+                           (UINT)g_gameVPs[0].Width == g_sceneRenderW && (UINT)g_gameVPs[0].Height == g_sceneRenderH &&
+                           g_gameVPs[0].TopLeftX == 0.0f && g_gameVPs[0].TopLeftY == 0.0f;
+    const float jx = g_dlssEngine.GetJitterX();
+    const float jy = g_dlssEngine.GetJitterY();
+    if (!gameJustSet && wantShift == g_vpCurrentlyShifted &&
+        (!wantShift || (g_vpCurShiftX == jx && g_vpCurShiftY == jy))) {
+        return;
+    }
+    if (wantShift) {
+        D3D11_VIEWPORT v[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+        std::memcpy(v, g_gameVPs, g_gameVPCount * sizeof(D3D11_VIEWPORT));
+        v[0].TopLeftX += jx;
+        v[0].TopLeftY += jy;
+        v[0].Width    += 1.0f; // +1px overscan prevents negative-jitter right/bottom edge drop
+        v[0].Height   += 1.0f;
+        oRSSetViewports(ctx, g_gameVPCount, v);
+        g_vpCurrentlyShifted = true;
+        g_jitterAppliedThisFrame = true;
+        g_vpCurShiftX = jx;
+        g_vpCurShiftY = jy;
+    } else {
+        oRSSetViewports(ctx, g_gameVPCount, g_gameVPs);
+        g_vpCurrentlyShifted = false;
+    }
+}
+
+struct ScopedFsUnshiftGuard {
+    ID3D11DeviceContext* ctx = nullptr;
+    bool unshifted = false;
+    ScopedFsUnshiftGuard(ID3D11DeviceContext* c, UINT vertexCount) : ctx(c) {
+        // V22.3: Only unshift fullscreen non-indexed fog triangles (Draw verts=3 or 4, depth 0..1)!
+        // NEVER unshift DrawIndexed(6) which can be 2-triangle 3D cabin screens/signs!
+        if (ctx && (vertexCount == 3u || vertexCount == 4u) && g_vpCurrentlyShifted &&
+            g_gameVPCount > 0 && g_gameVPs[0].MinDepth == 0.0f && g_gameVPs[0].MaxDepth == 1.0f) {
+            ReconcileDlssViewports(ctx, false, true);
+            unshifted = true;
+        }
+    }
+    ~ScopedFsUnshiftGuard() {
+        if (unshifted && ctx) {
+            ReconcileDlssViewports(ctx, false, false);
+        }
+    }
+};
+
+inline void RecordMvpForDlssIfNeeded(ID3D11DeviceContext* ctx, UINT indexCount, UINT startIndex, INT baseVertex) {
+    if (!g_isMainGBufferJitterPass || !g_context1 || g_gameVPCount == 0 || indexCount < 12u) return;
+    const int layer = (g_gameVPs[0].MinDepth >= 0.85f) ? 1 : 0;
+    if (!g_dlssEngine.CanRecordMvp(layer)) return;
+    ID3D11Buffer* cb = nullptr;
+    UINT first = 0, num = 0;
+    g_context1->VSGetConstantBuffers1(0, 1, &cb, &first, &num);
+    if (!cb) return;
+    const UINT byteOff = first * 16u + 64u;
+    D3D11_BUFFER_DESC bd{};
+    cb->GetDesc(&bd);
+    if (num >= 8u && byteOff + 64u <= bd.ByteWidth) {
+        MvpDrawKey key{};
+        ID3D11Buffer* ib = nullptr; DXGI_FORMAT ibFmt = DXGI_FORMAT_UNKNOWN; UINT ibOff = 0;
+        ID3D11Buffer* vb = nullptr; UINT vbStride = 0, vbOff = 0;
+        ctx->IAGetIndexBuffer(&ib, &ibFmt, &ibOff);
+        ctx->IAGetVertexBuffers(0, 1, &vb, &vbStride, &vbOff);
+        key.ib = ib; key.vb = vb; key.ibOffset = ibOff; key.vbOffset = vbOff;
+        key.indexCount = indexCount; key.startIndex = startIndex; key.baseVertex = baseVertex;
+        if (ib) ib->Release();
+        if (vb) vb->Release();
+        g_inInternalCall = true;
+        g_dlssEngine.RecordMvpCandidate(ctx, layer, cb, byteOff, key);
+        g_inInternalCall = false;
+    }
+    cb->Release();
+}
 
 enum class PSRole : int {
     None = 0,
     MainComposeRainy = 1,
     MainComposeSunny = 2,
-    MainFog = 3,
-    MainTonemap = 4,
-    FoliageWorld = 5,
-    AutoTonemap = 6,
-    PreAAPrepare = 7,
-    P2GbufferMaterial = 8
+    MainComposeNonPlanarRain = 3,
+    MainFog = 4,
+    MainTonemap = 5,
+    FoliageWorld = 6,
+    AutoTonemap = 7,
+    PreAAPrepare = 8,
+    P2GbufferMaterial = 9,
+    P2RoadRipple = 10,
+    FinalScaleBlit = 11
 };
 PSRole g_currentPSRole = PSRole::None;
+bool   g_loggedRoadVSCB = false;
+
+// V21.2 Zero-Latency Current-Draw Road VS CB0 Forwarder (RAII restores previous PS b11, ZERO QueryInterface!)
+struct ScopedRoadVSCBGuard {
+    ID3D11DeviceContext*  ctx = nullptr;
+    ID3D11DeviceContext1* ctx1 = nullptr;
+    ID3D11Buffer*         prevPS11 = nullptr;
+    UINT                  prevFirst = 0;
+    UINT                  prevNum = 0;
+    bool                  bound = false;
+
+    ScopedRoadVSCBGuard(ID3D11DeviceContext* c, bool active) : ctx(c), ctx1(g_context1) {
+        if (!active || !ctx) return;
+        ID3D11Buffer* vsCB0 = nullptr;
+        UINT vsFirst = 0, vsNum = 4096;
+        if (ctx1) {
+            ctx1->VSGetConstantBuffers1(0, 1, &vsCB0, &vsFirst, &vsNum);
+        } else {
+            ctx->VSGetConstantBuffers(0, 1, &vsCB0);
+        }
+        if (!vsCB0) return;
+        if (ctx1) {
+            ctx1->PSGetConstantBuffers1(11, 1, &prevPS11, &prevFirst, &prevNum);
+            UINT bindNum = (vsNum >= 16) ? vsNum : 4096;
+            ctx1->PSSetConstantBuffers1(11, 1, &vsCB0, &vsFirst, &bindNum);
+        } else {
+            ctx->PSGetConstantBuffers(11, 1, &prevPS11);
+            ctx->PSSetConstantBuffers(11, 1, &vsCB0);
+        }
+        if (!g_loggedRoadVSCB) {
+            g_loggedRoadVSCB = true;
+            Logger::Info("Stage3GI V21.2: Zero-Latency Road VS CB0 forwarded to PS b11 (FirstConst=%u, NumConsts=%u, RAII restored)!",
+                         vsFirst, vsNum);
+        }
+        vsCB0->Release();
+        bound = true;
+    }
+
+    ~ScopedRoadVSCBGuard() {
+        if (!bound || !ctx) return;
+        if (ctx1) {
+            UINT n = prevPS11 ? ((prevNum >= 16) ? prevNum : 4096) : 0;
+            UINT f = prevPS11 ? prevFirst : 0;
+            ctx1->PSSetConstantBuffers1(11, 1, &prevPS11, &f, &n);
+        } else {
+            ctx->PSSetConstantBuffers(11, 1, &prevPS11);
+        }
+        if (prevPS11) prevPS11->Release();
+    }
+};
 
 // V19.3 Universal Linear HDR SRV scanner for auto-discovered def.tonemap permutations (e.g. wet-windshield / DOF)
 ID3D11ShaderResourceView* FindMainHDRInputSRV(ID3D11DeviceContext* ctx, uint32_t capW, uint32_t capH, UINT& outSlot) {
     outSlot = 0;
-    if (!ctx || capW < 1024 || capH < 576) return nullptr;
+    if (!ctx || capW < 640 || capH < 360) return nullptr;
     ID3D11ShaderResourceView* srvs[4] = {};
     ctx->PSGetShaderResources(0, 4, srvs);
     ID3D11ShaderResourceView* found = nullptr;
@@ -205,7 +476,7 @@ void UpdateStage2ConstantBuffer(ID3D11DeviceContext* ctx) {
     const double nowSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_startTime).count();
     sc.p7[0] = g_config.enableP2GbufferMaterials ? g_config.p2FoliageVolume : 0.0f;
     sc.p7[1] = static_cast<float>(std::fmod(nowSec > 0.0 ? nowSec : 0.0, 3600.0));
-    sc.p7[2] = (g_config.enableP2GbufferMaterials && g_stage3GI.HasCapturedRainComposeCB()) ? 1.0f : 0.0f;
+    sc.p7[2] = g_config.enableP2GbufferMaterials ? 1.0f : 0.0f;
     sc.p7[3] = g_config.enableP2GbufferMaterials ? g_config.p2WaterGlassQuality : 0.0f;
 
     D3D11_MAPPED_SUBRESOURCE ms{};
@@ -213,12 +484,6 @@ void UpdateStage2ConstantBuffer(ID3D11DeviceContext* ctx) {
         std::memcpy(ms.pData, &sc, sizeof(sc));
         ctx->Unmap(g_stage2CB, 0);
     }
-}
-
-bool NeedsStage1DepthCapture() {
-    if (!g_config.enabled) return false;
-    return g_config.enableIBL || g_config.enableGTAO ||
-           (g_config.debugView == 1 || g_config.debugView == 2 || g_config.debugView == 3);
 }
 
 bool g_factoryHooked = false;
@@ -242,6 +507,14 @@ bool EnsureBackbufferRTV(IDXGISwapChain* sc, ID3D11Texture2D** outBBTex) {
     if (!sc || !g_device) return false;
     ID3D11Texture2D* bb = nullptr;
     if (FAILED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&bb)) || !bb) return false;
+    {
+        D3D11_TEXTURE2D_DESC bd{};
+        bb->GetDesc(&bd);
+        g_bbTexPtr = (void*)bb;
+        g_bbW      = bd.Width;
+        g_bbH      = bd.Height;
+        g_bbFmt    = bd.Format;
+    }
     if (!g_bbRTV) {
         if (FAILED(g_device->CreateRenderTargetView(bb, nullptr, &g_bbRTV))) {
             bb->Release();
@@ -253,18 +526,121 @@ bool EnsureBackbufferRTV(IDXGISwapChain* sc, ID3D11Texture2D** outBBTex) {
     return true;
 }
 
+bool TryExecuteDlssFinalBlit(ID3D11DeviceContext* ctx) {
+    if (g_jrdevoDetected || g_config.dlssMode <= 0 || !g_dlssEngine.IsReady() ||
+        g_dlssEngine.RanThisFrame() || g_dlssFinalBlitAttempted) {
+        return false;
+    }
+    if (g_stage3GI.RanPreAAThisFrame() || g_stage3GI.RanPreAAPrevFrame()) {
+        return false; // Game native TAA is active — do not stack DLSS/TAA on top!
+    }
+    if (g_sceneRenderW > g_bbW || g_sceneRenderH > g_bbH) {
+        return false; // >100% scaling fast exit
+    }
+    if (!g_dlssEngine.HasHwDepthThisFrame()) {
+        return false;
+    }
+    if (g_currentPSRole == PSRole::MainTonemap || g_currentPSRole == PSRole::AutoTonemap) {
+        return false;
+    }
+
+    ID3D11RenderTargetView* rtv0 = nullptr;
+    ctx->OMGetRenderTargets(1, &rtv0, nullptr);
+    if (!rtv0) return false;
+
+    D3D11_RENDER_TARGET_VIEW_DESC rvd{};
+    rtv0->GetDesc(&rvd);
+    ID3D11Resource* rtRes = nullptr;
+    rtv0->GetResource(&rtRes);
+    if (!rtRes) { rtv0->Release(); return false; }
+
+    // V22.4: Require exact backbuffer texture identity when known (prevents hijacking 100%-scale SMAA intermediate RTs!)
+    bool isBB = (g_bbTexPtr != nullptr) ? ((void*)rtRes == g_bbTexPtr) : false;
+    uint32_t outW = g_bbW, outH = g_bbH;
+    if (!isBB && g_bbTexPtr == nullptr) {
+        ID3D11Texture2D* rtTex = nullptr;
+        if (SUCCEEDED(rtRes->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&rtTex)) && rtTex) {
+            D3D11_TEXTURE2D_DESC bd{};
+            rtTex->GetDesc(&bd);
+            rtTex->Release();
+            if (g_bbW > 0 && bd.Width == g_bbW && bd.Height == g_bbH &&
+                bd.Format == g_bbFmt && bd.SampleDesc.Count == 1) {
+                isBB = true;
+                outW = bd.Width;
+                outH = bd.Height;
+            }
+        }
+    }
+    if (!isBB || outW < 640 || outH < 360) {
+        rtRes->Release();
+        rtv0->Release();
+        return false;
+    }
+
+    ID3D11ShaderResourceView* srcSRV = nullptr;
+    ctx->PSGetShaderResources(0, 1, &srcSRV);
+    if (!srcSRV) {
+        rtRes->Release();
+        rtv0->Release();
+        return false;
+    }
+    ID3D11Resource* srcRes = nullptr;
+    srcSRV->GetResource(&srcRes);
+    bool srcOK = false;
+    if (srcRes && (void*)srcRes != (void*)rtRes) {
+        ID3D11Texture2D* st = nullptr;
+        if (SUCCEEDED(srcRes->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&st)) && st) {
+            D3D11_TEXTURE2D_DESC sd{};
+            st->GetDesc(&sd);
+            st->Release();
+            srcOK = (sd.SampleDesc.Count == 1 &&
+                     sd.Width == g_dlssEngine.GetSceneDepthW() &&
+                     sd.Height == g_dlssEngine.GetSceneDepthH());
+        }
+    }
+    if (srcRes) srcRes->Release();
+    rtRes->Release();
+
+    bool executed = false;
+    if (srcOK) {
+        // Latch attempted once we hit the actual scene->backbuffer blit so HUD/UI quads never churn COM calls!
+        g_dlssFinalBlitAttempted = true;
+        g_inInternalCall = true;
+        executed = g_dlssEngine.ExecuteAtFinalBlit(ctx, g_context1, srcSRV, rtv0, outW, outH,
+                                                   rvd.Format, g_stage3GI, g_config, g_frameNumber,
+                                                   g_lastFrameDt, g_jitterAppliedThisFrame);
+        g_inInternalCall = false;
+    }
+    srcSRV->Release();
+    rtv0->Release();
+    return executed;
+}
+
 void RunLightingPipelineOnSwapChain(IDXGISwapChain* sc, float dt) {
     if (!g_pipelineReady || !g_context || !sc) return;
+
+    // V22.4 Lazy Stage-1 HDR + Optional CAS (legacy GTAO/IBL/post-TAA/FXAA removed; 0 MB VRAM & 0 ms when off!)
+    LightingConfig effCfg = g_config;
+    if (g_dlssEngine.RanThisFrame() && g_config.dlssSharpness > 0.005f) {
+        effCfg.enableCAS = false; // Avoid double-sharpening over DLSS/TAA RCAS
+    }
+    const bool anyPostNeeded = effCfg.enabled &&
+        (effCfg.enableHDRTonemap || effCfg.enableCAS ||
+         (effCfg.splitScreenCompare && !effCfg.enableStage3GI) ||
+         (effCfg.debugView == 5));
+    if (!anyPostNeeded) {
+        // Still allow lazy pipeline to release HDR/CAS VRAM immediately if user turned them off
+        g_inInternalCall = true;
+        g_pipeline.Execute(g_context, nullptr, nullptr, nullptr, effCfg, dt);
+        g_inInternalCall = false;
+        return;
+    }
+
     ID3D11Texture2D* bb = nullptr;
     if (!EnsureBackbufferRTV(sc, &bb) || !bb) return;
 
     g_inInternalCall = true;
-    ID3D11ShaderResourceView* depthSRV = nullptr;
-    if (NeedsStage1DepthCapture()) {
-        g_depthCap.CaptureBestAtPresent(g_context);
-        depthSRV = g_depthCap.HasValidDepth() ? g_depthCap.GetDepthSRV() : nullptr;
-    }
-    g_pipeline.Execute(g_context, bb, g_bbRTV, depthSRV, g_config, dt);
+    g_pipeline.Execute(g_context, bb, g_bbRTV, nullptr, effCfg, dt);
     g_inInternalCall = false;
 
     bb->Release();
@@ -275,17 +651,11 @@ void TrackDrawCall(ID3D11DeviceContext* ctx, uint32_t elemCount) {
 
     const bool capturing = g_tracker.IsCapturingThisFrame();
     const bool needMidInject = (!g_injectedThisFrame && !g_config.injectBeforePSHash.empty());
-    const bool needDepth = NeedsStage1DepthCapture();
 
-    // ZERO-COST FAST PATH: When Stage-2 native shaders are running and Stage-1 depth capture isn't needed,
-    // return immediately with ZERO D3D11 state queries, ZERO COM RefCounts, and ZERO mutex locks!
-    if (!capturing && !needMidInject && !needDepth) return;
+    // ZERO-COST FAST PATH: Return immediately with ZERO D3D11 state queries, COM RefCounts, or mutex locks!
+    if (!capturing && !needMidInject) return;
 
-    if (needDepth && g_cachedBoundDSV) {
-        g_depthCap.OnDrawWithDSV(ctx, g_cachedBoundDSV, elemCount);
-    }
-
-    if (capturing || needMidInject) {
+    {
         ID3D11RenderTargetView* rtvs[8] = {};
         ID3D11DepthStencilView* dsv = nullptr;
         ctx->OMGetRenderTargets(8, rtvs, &dsv);
@@ -415,6 +785,8 @@ void STDMETHODCALLTYPE hkPSSetShader(ID3D11DeviceContext* ctx, ID3D11PixelShader
             g_currentPSRole = PSRole::MainComposeRainy;
         } else if (g_tracker.IsMainComposeSunnyPS(pPixelShader)) {
             g_currentPSRole = PSRole::MainComposeSunny;
+        } else if (g_tracker.IsMainComposeNonPlanarRainPS(pPixelShader)) {
+            g_currentPSRole = PSRole::MainComposeNonPlanarRain;
         } else if (g_tracker.IsMainFogPS(pPixelShader)) {
             g_currentPSRole = PSRole::MainFog;
         } else if (g_tracker.IsMainTonemapPS(pPixelShader)) {
@@ -425,6 +797,10 @@ void STDMETHODCALLTYPE hkPSSetShader(ID3D11DeviceContext* ctx, ID3D11PixelShader
             g_currentPSRole = PSRole::FoliageWorld;
         } else if (g_tracker.IsPreAAPreparePS(pPixelShader)) {
             g_currentPSRole = PSRole::PreAAPrepare;
+        } else if (g_tracker.IsFinalScaleBlitPS(pPixelShader)) {
+            g_currentPSRole = PSRole::FinalScaleBlit;
+        } else if (g_tracker.IsRoadRipplePS(pPixelShader)) {
+            g_currentPSRole = PSRole::P2RoadRipple;
         } else if (g_tracker.IsP2GbufferMaterialPS(pPixelShader)) {
             g_currentPSRole = PSRole::P2GbufferMaterial;
         } else {
@@ -432,16 +808,16 @@ void STDMETHODCALLTYPE hkPSSetShader(ID3D11DeviceContext* ctx, ID3D11PixelShader
         }
     }
     if (!g_inInternalCall && pPixelShader && g_config.enabled && g_config.enableShaderOverrides) {
-        const bool skipP2 = (!g_config.enableP2GbufferMaterials && g_tracker.IsP2GbufferMaterialPS(pPixelShader));
-        if (!skipP2) {
+        const bool isP2 = (ctx == g_context)
+            ? (g_currentPSRole == PSRole::P2GbufferMaterial || g_currentPSRole == PSRole::P2RoadRipple)
+            : g_tracker.IsP2GbufferMaterialPS(pPixelShader);
+        if (g_config.enableP2GbufferMaterials || !isP2) {
             if (ID3D11PixelShader* ov = g_tracker.GetOverridePSFast(pPixelShader)) {
                 if (g_stage2CB) {
                     ctx->PSSetConstantBuffers(13, 1, &g_stage2CB);
                 }
-                if (g_currentPSRole == PSRole::MainComposeRainy) {
-                    g_stage3GI.BindWorldCamCBToSlot(ctx, 12);
-                } else if (g_currentPSRole == PSRole::P2GbufferMaterial && g_stage3GI.GetLiveRainLevel() > 0.005f) {
-                    g_stage3GI.BindComposeCBToSlot(ctx, 11);
+                if (ctx == g_context &&
+                    (g_currentPSRole == PSRole::MainComposeRainy || g_currentPSRole == PSRole::MainComposeNonPlanarRain)) {
                     g_stage3GI.BindWorldCamCBToSlot(ctx, 12);
                 }
                 oPSSetShader(ctx, ov, ppClassInstances, NumClassInstances);
@@ -452,64 +828,192 @@ void STDMETHODCALLTYPE hkPSSetShader(ID3D11DeviceContext* ctx, ID3D11PixelShader
     oPSSetShader(ctx, pPixelShader, ppClassInstances, NumClassInstances);
 }
 
+void STDMETHODCALLTYPE hkPSSetSamplers(ID3D11DeviceContext* ctx, UINT StartSlot, UINT NumSamplers,
+                                       ID3D11SamplerState* const* ppSamplers) {
+    // V22.4: Apply negative Texture Mip LOD Bias ONLY during upscaled main 3D scene pass (0.5ns fast bypass at 100% scale!)
+    if (!g_inInternalCall && ctx == g_context && g_isMainSceneJitterPass &&
+        g_activeMipLodBias < -0.05f && ppSamplers && NumSamplers > 0 && NumSamplers <= D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT) {
+        ID3D11SamplerState* swapped[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT];
+        bool changed = false;
+        for (UINT i = 0; i < NumSamplers; ++i) {
+            ID3D11SamplerState* s = ppSamplers[i];
+            ID3D11SamplerState* b = s ? GetOrCreateBiasedSampler(s, g_activeMipLodBias) : nullptr;
+            swapped[i] = b;
+            if (b != s) changed = true;
+        }
+        if (changed) {
+            oPSSetSamplers(ctx, StartSlot, NumSamplers, swapped);
+            return;
+        }
+    }
+    oPSSetSamplers(ctx, StartSlot, NumSamplers, ppSamplers);
+}
+
+void STDMETHODCALLTYPE hkRSSetViewports(ID3D11DeviceContext* ctx, UINT NumViewports, const D3D11_VIEWPORT* pViewports) {
+    if (!g_inInternalCall && ctx == g_context) {
+        UINT n = (pViewports && NumViewports > 0)
+               ? std::min(NumViewports, (UINT)D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE)
+               : 0u;
+        g_gameVPCount = n;
+        if (n > 0) {
+            if (n == 1) g_gameVPs[0] = pViewports[0];
+            else std::memcpy(g_gameVPs, pViewports, n * sizeof(D3D11_VIEWPORT));
+            if (g_isMainSceneJitterPass || g_vpCurrentlyShifted) {
+                ReconcileDlssViewports(ctx, true, false);
+                return;
+            }
+        } else {
+            g_vpCurrentlyShifted = false;
+        }
+    }
+    oRSSetViewports(ctx, NumViewports, pViewports);
+}
+
 void STDMETHODCALLTYPE hkOMSetRenderTargets(ID3D11DeviceContext* ctx, UINT NumViews,
                                             ID3D11RenderTargetView* const* ppRenderTargetViews,
                                             ID3D11DepthStencilView* pDepthStencilView) {
     if (!g_inInternalCall && ctx == g_context) {
-        g_cachedBoundDSV = pDepthStencilView;
-        if (g_config.enableHardwareDXR && g_dxrEngine.IsHardwareDXRReady()) {
-            bool isGBuf = false;
-            if (NumViews >= 3 && pDepthStencilView != nullptr && ppRenderTargetViews != nullptr && ppRenderTargetViews[0] != nullptr) {
-                ID3D11Resource* r = nullptr;
-                ppRenderTargetViews[0]->GetResource(&r);
-                if (r) {
+        bool isGBuf = false;
+        bool isGBufJitter = false;
+        bool isJitterPass = false;
+        bool isBB = false;
+        bool isTonemapRT = false;
+
+        const bool needDlss = !g_jrdevoDetected && g_config.dlssMode > 0 && g_dlssEngine.IsReady();
+        const bool needTonemapCheck = g_config.enabled && g_config.enableStage3GI &&
+                                      g_stage3GI.HasCapturedGBuffer() && !g_stage3GI.RanThisFrame();
+        const bool needDXR = g_config.enableHardwareDXR && g_dxrEngine.IsHardwareDXRReady();
+
+        // Fast-skip shadow passes (NumViews==0) and 2-RTV without scene DSV with ZERO COM calls!
+        const bool check2RtvGlass = (NumViews == 2 && pDepthStencilView != nullptr && needDlss && g_sceneDepthTexPtr != nullptr);
+        if (NumViews > 0 && (NumViews != 2 || check2RtvGlass) && ppRenderTargetViews && ppRenderTargetViews[0] &&
+            (needDlss || needTonemapCheck || needDXR)) {
+
+            if (NumViews == 4 && pDepthStencilView != nullptr && (needDlss || needDXR)) {
+                // Main 3D G-Buffer candidate (~3-4 binds/frame!)
+                ID3D11Resource* r0 = nullptr;
+                ppRenderTargetViews[0]->GetResource(&r0);
+                if (r0) {
                     ID3D11Texture2D* t2 = nullptr;
-                    if (SUCCEEDED(r->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&t2)) && t2) {
+                    if (SUCCEEDED(r0->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&t2)) && t2) {
                         D3D11_TEXTURE2D_DESC td{};
                         t2->GetDesc(&td);
-                        uint32_t mainW = g_stage3GI.GetFullWidth();
-                        uint32_t mainH = g_stage3GI.GetFullHeight();
-                        bool sizeMatch = (mainW >= 1024 && mainH >= 576)
-                            ? (td.Width == mainW && td.Height == mainH)
-                            : (td.Width >= 1024 && td.Height >= 576);
-                        isGBuf = (sizeMatch && td.SampleDesc.Count == 1);
                         t2->Release();
+                        if (td.SampleDesc.Count == 1 && td.Width >= 640 && td.Height >= 360 &&
+                            !(td.Width <= 1024 && td.Height <= 1024 && td.Width == td.Height)) {
+                            if (needDlss) {
+                                const uint64_t area = (uint64_t)td.Width * (uint64_t)td.Height;
+                                const uint64_t curArea = (uint64_t)g_dlssEngine.GetSceneDepthW() * (uint64_t)g_dlssEngine.GetSceneDepthH();
+                                // V22.4 Mirror/Rain-Reflection Guard: reject smaller 4-RTV passes when previous frame's main scene was larger
+                                // (allows real live scaling downgrade after 2 consecutive frames without full-size G-Buffer)
+                                const bool smallerThanPrevMain = (g_prevMainRenderW >= 640 && g_prevMainRenderH >= 360) &&
+                                                                 (td.Width < g_prevMainRenderW || td.Height < g_prevMainRenderH) &&
+                                                                 (g_smallerGbufFrames < 2);
+                                if (!smallerThanPrevMain && (curArea == 0 || area >= curArea)) {
+                                    ID3D11Resource* dRes = nullptr;
+                                    pDepthStencilView->GetResource(&dRes);
+                                    if (dRes) {
+                                        g_sceneDepthTexPtr = (void*)dRes;
+                                        ID3D11Texture2D* dTex = nullptr;
+                                        if (SUCCEEDED(dRes->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&dTex)) && dTex) {
+                                            g_dlssEngine.NotifySceneDepth(dTex);
+                                            dTex->Release();
+                                        }
+                                        dRes->Release();
+                                    }
+                                    g_sceneRenderW = td.Width;
+                                    g_sceneRenderH = td.Height;
+                                    g_sawMainGBufThisFrame = true;
+                                    isGBufJitter = true;
+                                    isJitterPass = true;
+                                }
+                            }
+                            if (needDXR) {
+                                uint32_t mainW = g_stage3GI.GetFullWidth();
+                                uint32_t mainH = g_stage3GI.GetFullHeight();
+                                isGBuf = (mainW >= 640 && mainH >= 360)
+                                    ? (td.Width == mainW && td.Height == mainH) : true;
+                            }
+                        }
                     }
-                    r->Release();
+                    r0->Release();
+                }
+            } else if ((NumViews == 1 || NumViews == 2) && pDepthStencilView != nullptr) {
+                // Forward & 2-RTV 3D glass MRT pass check: compare DSV pointer first before touching RTV0!
+                if (needDlss && g_sceneDepthTexPtr != nullptr) {
+                    ID3D11Resource* dRes = nullptr;
+                    pDepthStencilView->GetResource(&dRes);
+                    if (dRes) {
+                        const bool sameDepth = ((void*)dRes == g_sceneDepthTexPtr);
+                        dRes->Release();
+                        if (sameDepth) {
+                            ID3D11Resource* r0 = nullptr;
+                            ppRenderTargetViews[0]->GetResource(&r0);
+                            if (r0) {
+                                ID3D11Texture2D* t2 = nullptr;
+                                if (SUCCEEDED(r0->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&t2)) && t2) {
+                                    D3D11_TEXTURE2D_DESC td{};
+                                    t2->GetDesc(&td);
+                                    t2->Release();
+                                    const bool fmtOK = (td.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+                                                        td.Format == DXGI_FORMAT_R11G11B10_FLOAT ||
+                                                        (NumViews == 2 && (td.Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
+                                                                           td.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)));
+                                    if (td.SampleDesc.Count == 1 &&
+                                        td.Width == g_sceneRenderW && td.Height == g_sceneRenderH && fmtOK) {
+                                        isJitterPass = true;
+                                    }
+                                }
+                                r0->Release();
+                            }
+                        }
+                    }
+                }
+            } else if (NumViews == 1 && pDepthStencilView == nullptr) {
+                if (needTonemapCheck || (needDlss && !g_dlssEngine.RanThisFrame() && !g_dlssFinalBlitAttempted && g_dlssEngine.HasHwDepthThisFrame())) {
+                    // Only inspect 1-RTV DSV=null binds in the tiny post-G-Buffer pre-HUD window!
+                    ID3D11Resource* r0 = nullptr;
+                    ppRenderTargetViews[0]->GetResource(&r0);
+                    if (r0) {
+                        if (g_bbTexPtr != nullptr && (void*)r0 == g_bbTexPtr) {
+                            isBB = true;
+                        } else if (needTonemapCheck || (needDlss && g_bbTexPtr == nullptr)) {
+                            ID3D11Texture2D* t2 = nullptr;
+                            if (SUCCEEDED(r0->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&t2)) && t2) {
+                                D3D11_TEXTURE2D_DESC td{};
+                                t2->GetDesc(&td);
+                                t2->Release();
+                                if (td.SampleDesc.Count == 1) {
+                                    if (needDlss && g_bbTexPtr == nullptr && g_bbW > 0 &&
+                                        td.Width == g_bbW && td.Height == g_bbH && td.Format == g_bbFmt) {
+                                        isBB = true;
+                                    }
+                                    if (needTonemapCheck &&
+                                        td.Width == g_stage3GI.GetCapturedWidth() && td.Height == g_stage3GI.GetCapturedHeight()) {
+                                        isTonemapRT = (td.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+                                                       td.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+                                                       td.Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
+                                                       td.Format == DXGI_FORMAT_B8G8R8A8_UNORM);
+                                    }
+                                }
+                            }
+                        }
+                        r0->Release();
+                    }
                 }
             }
-            g_isMainGBufferBound = isGBuf;
-        } else {
-            g_isMainGBufferBound = false;
         }
+        g_isMainGBufferBound      = isGBuf;
+        g_isMainGBufferJitterPass = isGBufJitter;
+        g_isMainSceneJitterPass   = isJitterPass;
+        g_isBackbufferBound       = isBB;
+        g_isTonemapTargetBound    = isTonemapRT;
 
-        // V19.3 Universal def.tonemap Target Detector (catches wet-windshield / DOF / extra ETS2 tonemap permutations!):
-        // Runs ONLY in the tiny ~8-call window between G-Buffer capture and Stage-3 execution -> near-zero CPU overhead!
-        bool isTonemapRT = false;
-        if (g_config.enabled && g_config.enableStage3GI &&
-            g_stage3GI.HasCapturedGBuffer() && !g_stage3GI.RanThisFrame() &&
-            NumViews == 1 && ppRenderTargetViews && ppRenderTargetViews[0]) {
-            ID3D11Resource* r = nullptr;
-            ppRenderTargetViews[0]->GetResource(&r);
-            if (r) {
-                ID3D11Texture2D* t2 = nullptr;
-                if (SUCCEEDED(r->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&t2)) && t2) {
-                    D3D11_TEXTURE2D_DESC td{};
-                    t2->GetDesc(&td);
-                    const bool isSRGB = (td.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
-                                         td.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
-                    const bool isSDR  = (td.Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
-                                         td.Format == DXGI_FORMAT_B8G8R8A8_UNORM);
-                    isTonemapRT = (td.SampleDesc.Count == 1 &&
-                                   td.Width  == g_stage3GI.GetCapturedWidth() &&
-                                   td.Height == g_stage3GI.GetCapturedHeight() &&
-                                   (isSRGB || (isSDR && pDepthStencilView == nullptr)));
-                    t2->Release();
-                }
-                r->Release();
-            }
+        oOMSetRenderTargets(ctx, NumViews, ppRenderTargetViews, pDepthStencilView);
+        if (isJitterPass || g_vpCurrentlyShifted) {
+            ReconcileDlssViewports(ctx, false, false);
         }
-        g_isTonemapTargetBound = isTonemapRT;
+        return;
     }
     oOMSetRenderTargets(ctx, NumViews, ppRenderTargetViews, pDepthStencilView);
 }
@@ -549,66 +1053,160 @@ void STDMETHODCALLTYPE hkUpdateSubresource1(ID3D11DeviceContext1* ctx, ID3D11Res
     oUpdateSubresource1(ctx, pDstResource, DstSubresource, pDstBox, pSrcData, SrcRowPitch, SrcDepthPitch, CopyFlags);
 }
 
-void STDMETHODCALLTYPE hkDiscardResource(ID3D11DeviceContext1* ctx, ID3D11Resource* pResource) {
-    if (!g_inInternalCall && (ID3D11DeviceContext*)ctx == g_context && pResource &&
-        g_config.enabled && g_config.enableHardwareDXR && g_dxrEngine.IsHardwareDXRReady()) {
+// V22.3: Snapshot hardware scene depth BEFORE ETS2 calls DiscardResource/DiscardView/DiscardView1!
+// Eliminates NVIDIA Ada/Ampere 8x8 hardware Z-compression garbage speckle (white stars on dark cabin when driving!).
+inline void TrySnapshotDlssDepthBeforeDiscard(ID3D11DeviceContext* ctx, ID3D11Resource* res, const char* tag) {
+    if (g_inInternalCall || !ctx || ctx != g_context || !res) return;
+    if (g_jrdevoDetected || g_config.dlssMode <= 0 || !g_dlssEngine.IsReady()) return;
+    if (g_dlssEngine.HasHwDepthSnapThisFrame()) return;
+    if ((void*)res == g_sceneDepthTexPtr || g_dlssEngine.IsSceneDepthResource(res)) {
         g_inInternalCall = true;
-        g_dxrEngine.OnBeforeMapDiscard(g_context, pResource);
+        g_dlssEngine.SnapshotHwDepth(ctx, tag);
         g_inInternalCall = false;
+    }
+}
+
+void STDMETHODCALLTYPE hkDiscardResource(ID3D11DeviceContext1* ctx, ID3D11Resource* pResource) {
+    if (!g_inInternalCall && (ID3D11DeviceContext*)ctx == g_context && pResource) {
+        TrySnapshotDlssDepthBeforeDiscard(g_context, pResource, "DiscardResource");
+        if (g_config.enabled && g_config.enableHardwareDXR && g_dxrEngine.IsHardwareDXRReady()) {
+            g_inInternalCall = true;
+            g_dxrEngine.OnBeforeMapDiscard(g_context, pResource);
+            g_inInternalCall = false;
+        }
     }
     oDiscardResource(ctx, pResource);
 }
 
+void STDMETHODCALLTYPE hkDiscardView(ID3D11DeviceContext1* ctx, ID3D11View* pResourceView) {
+    if (!g_inInternalCall && (ID3D11DeviceContext*)ctx == g_context && pResourceView &&
+        !g_jrdevoDetected && g_config.dlssMode > 0 && g_dlssEngine.IsReady() &&
+        !g_dlssEngine.HasHwDepthSnapThisFrame() && g_dlssEngine.HasHwDepthThisFrame()) {
+        ID3D11Resource* res = nullptr;
+        pResourceView->GetResource(&res);
+        if (res) {
+            TrySnapshotDlssDepthBeforeDiscard(g_context, res, "DiscardView");
+            res->Release();
+        }
+    }
+    oDiscardView(ctx, pResourceView);
+}
+
+void STDMETHODCALLTYPE hkDiscardView1(ID3D11DeviceContext1* ctx, ID3D11View* pResourceView,
+                                      const D3D11_RECT* pRects, UINT NumRects) {
+    if (!g_inInternalCall && (ID3D11DeviceContext*)ctx == g_context && pResourceView &&
+        !g_jrdevoDetected && g_config.dlssMode > 0 && g_dlssEngine.IsReady() &&
+        !g_dlssEngine.HasHwDepthSnapThisFrame() && g_dlssEngine.HasHwDepthThisFrame()) {
+        ID3D11Resource* res = nullptr;
+        pResourceView->GetResource(&res);
+        if (res) {
+            TrySnapshotDlssDepthBeforeDiscard(g_context, res, "DiscardView1");
+            res->Release();
+        }
+    }
+    oDiscardView1(ctx, pResourceView, pRects, NumRects);
+}
+
 void STDMETHODCALLTYPE hkDrawIndexed(ID3D11DeviceContext* ctx, UINT IndexCount, UINT StartIndexLocation, INT BaseVertexLocation) {
-    if (!g_inInternalCall && ctx == g_context && g_config.enabled && g_config.enableStage3GI) {
-        const bool isFallbackTonemap = !g_stage3GI.RanThisFrame() &&
+    const bool needStage3  = g_config.enabled && g_config.enableStage3GI;
+    const bool needStage2  = g_config.enabled && g_config.enableShaderOverrides;
+    const bool needDlss    = !g_jrdevoDetected && g_config.dlssMode > 0 && g_dlssEngine.IsReady();
+    if (!g_inInternalCall && ctx == g_context && (needStage3 || needStage2 || needDlss)) {
+        // V22.4 Final Scale Blit -> Built-in NVIDIA DLAA / DLSS 4 / 6-DOF TAA + RCAS direct output to SwapChain Backbuffer!
+        if (needDlss && !g_dlssEngine.RanThisFrame() && !g_dlssFinalBlitAttempted &&
+            (g_currentPSRole == PSRole::FinalScaleBlit || (g_isBackbufferBound && (IndexCount == 3 || IndexCount == 4 || IndexCount == 6))) &&
+            TryExecuteDlssFinalBlit(ctx)) {
+            return;
+        }
+        const bool isFallbackTonemap = needStage3 && !g_stage3GI.RanThisFrame() &&
                                        ((g_currentPSRole == PSRole::AutoTonemap) ||
                                         (g_currentPSRole != PSRole::MainTonemap && g_isTonemapTargetBound &&
                                          (IndexCount == 3 || IndexCount == 4 || IndexCount == 6) &&
                                          g_stage3GI.HasCapturedGBuffer()));
-        if (g_currentPSRole == PSRole::MainComposeRainy || g_currentPSRole == PSRole::MainComposeSunny) {
-            g_inInternalCall = true;
-            g_stage3GI.CaptureGBufferAtMainCompose(ctx, g_currentPSRole == PSRole::MainComposeSunny);
-            g_inInternalCall = false;
-        } else if (g_currentPSRole == PSRole::FoliageWorld && !g_stage3GI.HasCapturedCamPosThisFrame()) {
+        if (g_currentPSRole == PSRole::MainComposeRainy ||
+            g_currentPSRole == PSRole::MainComposeSunny ||
+            g_currentPSRole == PSRole::MainComposeNonPlanarRain) {
+            if (needStage3) {
+                const Stage3GI::ComposeMode cm =
+                    (g_currentPSRole == PSRole::MainComposeSunny) ? Stage3GI::ComposeMode::Sunny :
+                    (g_currentPSRole == PSRole::MainComposeNonPlanarRain) ? Stage3GI::ComposeMode::NonPlanarRain :
+                                                                             Stage3GI::ComposeMode::PlanarRain;
+                g_inInternalCall = true;
+                g_stage3GI.CaptureGBufferAtMainCompose(ctx, cm);
+                g_inInternalCall = false;
+            }
+            if (g_vpCurrentlyShifted) {
+                ReconcileDlssViewports(ctx, false, true);
+                TrackDrawCall(ctx, IndexCount);
+                oDrawIndexed(ctx, IndexCount, StartIndexLocation, BaseVertexLocation);
+                ReconcileDlssViewports(ctx, false, false);
+                return;
+            }
+        } else if (g_currentPSRole == PSRole::FoliageWorld && (needStage3 || needStage2) && !g_stage3GI.HasCapturedCamPosThisFrame()) {
             g_inInternalCall = true;
             g_stage3GI.CaptureWorldCameraAtFoliage(ctx);
             g_inInternalCall = false;
-        } else if (g_currentPSRole == PSRole::P2GbufferMaterial && g_config.enableP2GbufferMaterials && g_stage2CB) {
-            ctx->PSSetConstantBuffers(13, 1, &g_stage2CB);
-            if (g_stage3GI.GetLiveRainLevel() > 0.005f) {
-                g_stage3GI.BindComposeCBToSlot(ctx, 11);
-                g_stage3GI.BindWorldCamCBToSlot(ctx, 12);
-            }
-        } else if (g_currentPSRole == PSRole::MainFog) {
-            g_inInternalCall = true;
-            g_stage3GI.CaptureFrustumAtMainFog(ctx);
-            g_inInternalCall = false;
-        } else if (g_currentPSRole == PSRole::PreAAPrepare && g_stage3GI.HasCapturedGBuffer() && !g_stage3GI.RanThisFrame()) {
-            // V20.1 PRE-AA STAGE-3 INJECTION (BEFORE ETS2 SMAA + NATIVE TAA!):
-            // Guarantees 100% sub-pixel jitter alignment with G-Buffer AND lets ETS2 SMAA + 3D Motion-Vector TAA
-            // temporally anti-alias ALL foliage, streetlamps, wire fences, GI, shadows & reflections!
-            ID3D11ShaderResourceView* origHdr = nullptr;
-            ctx->PSGetShaderResources(0, 1, &origHdr);
-            if (origHdr) {
+        } else if (g_currentPSRole == PSRole::P2RoadRipple) {
+            if (needDlss) RecordMvpForDlssIfNeeded(ctx, IndexCount, StartIndexLocation, BaseVertexLocation);
+            if (needStage3 && !g_stage3GI.HasCapturedRoadViewThisFrame() && IndexCount >= 120u) {
                 g_inInternalCall = true;
-                ID3D11ShaderResourceView* enhanced = g_stage3GI.ExecuteBeforeTonemap(ctx, origHdr, g_config, g_frameNumber, &g_dxrEngine);
+                g_stage3GI.CaptureRoadViewMatrixOnce(ctx, IndexCount);
                 g_inInternalCall = false;
-                if (enhanced) {
-                    g_stage3GI.MarkRanPreAAThisFrame();
-                    if (!g_loggedPreAAInject) {
-                        g_loggedPreAAInject = true;
-                        Logger::Info("Stage3GI V20.1: Pre-AA Stage-3 injection ACTIVE at a7d091c8 (BEFORE SMAA + Native TAA!) — Zero Foliage/Lamp/Fence Shimmer!");
-                    }
-                    ctx->PSSetShaderResources(0, 1, &enhanced);
-                }
+            }
+            const bool wantRoadRip = needStage2 && g_config.enableP2GbufferMaterials &&
+                                     (g_config.p2RoadMicroNormal > 0.005f) && (g_stage3GI.GetLiveRainLevel() > 0.005f);
+            ScopedRoadVSCBGuard roadGuard(ctx, wantRoadRip);
+            if (g_isMainGBufferBound && needStage3 && g_config.enableHardwareDXR && g_dxrEngine.IsHardwareDXRReady()) {
+                g_inInternalCall = true;
+                g_dxrEngine.OnGBufferDrawIndexed(ctx, IndexCount, StartIndexLocation, BaseVertexLocation);
+                g_inInternalCall = false;
+            }
+            if (g_dxrEngine.IsDumpingThisFrame()) {
+                g_inInternalCall = true;
+                g_dxrEngine.InspectDrawForDump(ctx, g_tracker, IndexCount, 1, StartIndexLocation, BaseVertexLocation);
+                g_inInternalCall = false;
+            }
+            TrackDrawCall(ctx, IndexCount);
+            oDrawIndexed(ctx, IndexCount, StartIndexLocation, BaseVertexLocation);
+            return;
+        } else if (g_currentPSRole == PSRole::MainFog) {
+            if (needStage3) {
+                g_inInternalCall = true;
+                g_stage3GI.CaptureFrustumAtMainFog(ctx);
+                g_inInternalCall = false;
+            }
+            if (g_vpCurrentlyShifted) {
+                ReconcileDlssViewports(ctx, false, true);
                 TrackDrawCall(ctx, IndexCount);
                 oDrawIndexed(ctx, IndexCount, StartIndexLocation, BaseVertexLocation);
-                if (enhanced) {
-                    ctx->PSSetShaderResources(0, 1, &origHdr);
-                }
-                origHdr->Release();
+                ReconcileDlssViewports(ctx, false, false);
                 return;
+            }
+        } else if (g_currentPSRole == PSRole::PreAAPrepare) {
+            // V22.4: Always mark game native TAA active so built-in DLSS/TAA never double-stacks!
+            g_stage3GI.MarkRanPreAAThisFrame();
+            if (needStage3 && g_stage3GI.HasCapturedGBuffer() && !g_stage3GI.RanThisFrame()) {
+                ID3D11ShaderResourceView* origHdr = nullptr;
+                ctx->PSGetShaderResources(0, 1, &origHdr);
+                if (origHdr) {
+                    g_inInternalCall = true;
+                    ID3D11ShaderResourceView* enhanced = g_stage3GI.ExecuteBeforeTonemap(ctx, origHdr, g_config, g_frameNumber, &g_dxrEngine);
+                    g_inInternalCall = false;
+                    if (enhanced) {
+                        if (!g_loggedPreAAInject) {
+                            g_loggedPreAAInject = true;
+                            Logger::Info("Stage3GI V20.1: Pre-AA Stage-3 injection ACTIVE at a7d091c8 (BEFORE SMAA + Native TAA!) — Zero Foliage/Lamp/Fence Shimmer!");
+                        }
+                        ctx->PSSetShaderResources(0, 1, &enhanced);
+                    }
+                    TrackDrawCall(ctx, IndexCount);
+                    oDrawIndexed(ctx, IndexCount, StartIndexLocation, BaseVertexLocation);
+                    if (enhanced) {
+                        ctx->PSSetShaderResources(0, 1, &origHdr);
+                    }
+                    origHdr->Release();
+                    return;
+                }
             }
         } else if (g_currentPSRole == PSRole::MainTonemap || isFallbackTonemap) {
             const bool isKnownOvTonemap = (g_currentPSRole == PSRole::MainTonemap);
@@ -623,15 +1221,23 @@ void STDMETHODCALLTYPE hkDrawIndexed(ID3D11DeviceContext* ctx, UINT IndexCount, 
                 if (!isKnownOvTonemap && g_currentPSRole != PSRole::AutoTonemap) {
                     RecordAutoDiscoveredTonemapPS(ctx, hdrSlot, g_stage3GI.GetCapturedWidth(), g_stage3GI.GetCapturedHeight());
                 }
-                g_inInternalCall = true;
-                ID3D11ShaderResourceView* enhanced = g_stage3GI.ExecuteBeforeTonemap(ctx, origHdr, g_config, g_frameNumber, &g_dxrEngine);
-                g_inInternalCall = false;
+                ID3D11ShaderResourceView* enhanced = nullptr;
+                if (needDlss) {
+                    g_inInternalCall = true;
+                    g_dlssEngine.SnapshotHwDepth(ctx);
+                    g_inInternalCall = false;
+                }
+                if (needStage3 && origHdr) {
+                    g_inInternalCall = true;
+                    enhanced = g_stage3GI.ExecuteBeforeTonemap(ctx, origHdr, g_config, g_frameNumber, &g_dxrEngine);
+                    g_inInternalCall = false;
+                }
 
-                // V19.7: Bind Official MIT Tony McMapface 48^3 3D LUT at t15 / s15 (avoids collision with t14 g_albedoAO in fafa556a!)
+                // Bind Official MIT Tony McMapface 48^3 3D LUT at t15 / s15 when Stage-2 lighting is enabled!
                 ID3D11ShaderResourceView* origT15 = nullptr;
                 ID3D11SamplerState*       origS15 = nullptr;
-                ID3D11ShaderResourceView* tonySRV = isKnownOvTonemap ? g_stage3GI.GetTonyLUTSRV() : nullptr;
-                ID3D11SamplerState*       tonySmp = isKnownOvTonemap ? g_stage3GI.GetLinearClampSampler() : nullptr;
+                ID3D11ShaderResourceView* tonySRV = (isKnownOvTonemap && g_config.enabled) ? g_stage3GI.GetTonyLUTSRV() : nullptr;
+                ID3D11SamplerState*       tonySmp = (isKnownOvTonemap && g_config.enabled) ? g_stage3GI.GetLinearClampSampler() : nullptr;
                 if (tonySRV && tonySmp) {
                     ctx->PSGetShaderResources(15, 1, &origT15);
                     ctx->PSGetSamplers(15, 1, &origS15);
@@ -656,27 +1262,11 @@ void STDMETHODCALLTYPE hkDrawIndexed(ID3D11DeviceContext* ctx, UINT IndexCount, 
                 return;
             }
         }
-    } else if (!g_inInternalCall && ctx == g_context && g_currentPSRole == PSRole::MainTonemap && g_config.enabled) {
-        // Also bind Tony McMapface 3D LUT when Stage-2 is enabled while Stage-3 is toggled off!
-        ID3D11ShaderResourceView* tonySRV = g_stage3GI.GetTonyLUTSRV();
-        ID3D11SamplerState*       tonySmp = g_stage3GI.GetLinearClampSampler();
-        if (tonySRV && tonySmp) {
-            ID3D11ShaderResourceView* origT15 = nullptr;
-            ID3D11SamplerState*       origS15 = nullptr;
-            ctx->PSGetShaderResources(15, 1, &origT15);
-            ctx->PSGetSamplers(15, 1, &origS15);
-            ctx->PSSetShaderResources(15, 1, &tonySRV);
-            ctx->PSSetSamplers(15, 1, &tonySmp);
-            TrackDrawCall(ctx, IndexCount);
-            oDrawIndexed(ctx, IndexCount, StartIndexLocation, BaseVertexLocation);
-            ctx->PSSetShaderResources(15, 1, &origT15);
-            ctx->PSSetSamplers(15, 1, &origS15);
-            if (origT15) origT15->Release();
-            if (origS15) origS15->Release();
-            return;
-        }
     }
     if (!g_inInternalCall && ctx == g_context) {
+        if (needDlss) {
+            RecordMvpForDlssIfNeeded(ctx, IndexCount, StartIndexLocation, BaseVertexLocation);
+        }
         if (g_isMainGBufferBound && g_config.enabled && g_config.enableStage3GI && g_config.enableHardwareDXR && g_dxrEngine.IsHardwareDXRReady()) {
             g_inInternalCall = true;
             g_dxrEngine.OnGBufferDrawIndexed(ctx, IndexCount, StartIndexLocation, BaseVertexLocation);
@@ -693,55 +1283,93 @@ void STDMETHODCALLTYPE hkDrawIndexed(ID3D11DeviceContext* ctx, UINT IndexCount, 
 }
 
 void STDMETHODCALLTYPE hkDraw(ID3D11DeviceContext* ctx, UINT VertexCount, UINT StartVertexLocation) {
-    if (!g_inInternalCall && ctx == g_context && g_config.enabled && g_config.enableStage3GI) {
-        const bool isFallbackTonemap = !g_stage3GI.RanThisFrame() &&
+    const bool needStage3 = g_config.enabled && g_config.enableStage3GI;
+    const bool needStage2 = g_config.enabled && g_config.enableShaderOverrides;
+    const bool needDlss   = !g_jrdevoDetected && g_config.dlssMode > 0 && g_dlssEngine.IsReady();
+    if (!g_inInternalCall && ctx == g_context && (needStage3 || needStage2 || needDlss)) {
+        // V22.4 Final Scale Blit -> Built-in NVIDIA DLAA / DLSS 4 / 6-DOF TAA + RCAS direct output to SwapChain Backbuffer!
+        if (needDlss && !g_dlssEngine.RanThisFrame() && !g_dlssFinalBlitAttempted &&
+            (g_currentPSRole == PSRole::FinalScaleBlit || (g_isBackbufferBound && (VertexCount == 3 || VertexCount == 4 || VertexCount == 6))) &&
+            TryExecuteDlssFinalBlit(ctx)) {
+            return;
+        }
+        const bool isFallbackTonemap = needStage3 && !g_stage3GI.RanThisFrame() &&
                                        ((g_currentPSRole == PSRole::AutoTonemap) ||
                                         (g_currentPSRole != PSRole::MainTonemap && g_isTonemapTargetBound &&
                                          (VertexCount == 3 || VertexCount == 4 || VertexCount == 6) &&
                                          g_stage3GI.HasCapturedGBuffer()));
-        if (g_currentPSRole == PSRole::MainComposeRainy || g_currentPSRole == PSRole::MainComposeSunny) {
-            g_inInternalCall = true;
-            g_stage3GI.CaptureGBufferAtMainCompose(ctx, g_currentPSRole == PSRole::MainComposeSunny);
-            g_inInternalCall = false;
-        } else if (g_currentPSRole == PSRole::FoliageWorld && !g_stage3GI.HasCapturedCamPosThisFrame()) {
+        if (g_currentPSRole == PSRole::MainComposeRainy ||
+            g_currentPSRole == PSRole::MainComposeSunny ||
+            g_currentPSRole == PSRole::MainComposeNonPlanarRain) {
+            if (needStage3) {
+                const Stage3GI::ComposeMode cm =
+                    (g_currentPSRole == PSRole::MainComposeSunny) ? Stage3GI::ComposeMode::Sunny :
+                    (g_currentPSRole == PSRole::MainComposeNonPlanarRain) ? Stage3GI::ComposeMode::NonPlanarRain :
+                                                                             Stage3GI::ComposeMode::PlanarRain;
+                g_inInternalCall = true;
+                g_stage3GI.CaptureGBufferAtMainCompose(ctx, cm);
+                g_inInternalCall = false;
+            }
+            if (g_vpCurrentlyShifted) {
+                ReconcileDlssViewports(ctx, false, true);
+                TrackDrawCall(ctx, VertexCount);
+                oDraw(ctx, VertexCount, StartVertexLocation);
+                ReconcileDlssViewports(ctx, false, false);
+                return;
+            }
+        } else if (g_currentPSRole == PSRole::FoliageWorld && (needStage3 || needStage2) && !g_stage3GI.HasCapturedCamPosThisFrame()) {
             g_inInternalCall = true;
             g_stage3GI.CaptureWorldCameraAtFoliage(ctx);
             g_inInternalCall = false;
-        } else if (g_currentPSRole == PSRole::P2GbufferMaterial && g_config.enableP2GbufferMaterials && g_stage2CB) {
-            ctx->PSSetConstantBuffers(13, 1, &g_stage2CB);
-            if (g_stage3GI.GetLiveRainLevel() > 0.005f) {
-                g_stage3GI.BindComposeCBToSlot(ctx, 11);
-                g_stage3GI.BindWorldCamCBToSlot(ctx, 12);
-            }
-        } else if (g_currentPSRole == PSRole::MainFog) {
-            g_inInternalCall = true;
-            g_stage3GI.CaptureFrustumAtMainFog(ctx);
-            g_inInternalCall = false;
-        } else if (g_currentPSRole == PSRole::PreAAPrepare && g_stage3GI.HasCapturedGBuffer() && !g_stage3GI.RanThisFrame()) {
-            // V20.1 PRE-AA STAGE-3 INJECTION (BEFORE ETS2 SMAA + NATIVE TAA!):
-            // Guarantees 100% sub-pixel jitter alignment with G-Buffer AND lets ETS2 SMAA + 3D Motion-Vector TAA
-            // temporally anti-alias ALL foliage, streetlamps, wire fences, GI, shadows & reflections!
-            ID3D11ShaderResourceView* origHdr = nullptr;
-            ctx->PSGetShaderResources(0, 1, &origHdr);
-            if (origHdr) {
+        } else if (g_currentPSRole == PSRole::P2RoadRipple) {
+            if (needStage3 && !g_stage3GI.HasCapturedRoadViewThisFrame() && VertexCount >= 120u) {
                 g_inInternalCall = true;
-                ID3D11ShaderResourceView* enhanced = g_stage3GI.ExecuteBeforeTonemap(ctx, origHdr, g_config, g_frameNumber, &g_dxrEngine);
+                g_stage3GI.CaptureRoadViewMatrixOnce(ctx, VertexCount);
                 g_inInternalCall = false;
-                if (enhanced) {
-                    g_stage3GI.MarkRanPreAAThisFrame();
-                    if (!g_loggedPreAAInject) {
-                        g_loggedPreAAInject = true;
-                        Logger::Info("Stage3GI V20.1: Pre-AA Stage-3 injection ACTIVE at a7d091c8 (BEFORE SMAA + Native TAA!) — Zero Foliage/Lamp/Fence Shimmer!");
-                    }
-                    ctx->PSSetShaderResources(0, 1, &enhanced);
-                }
+            }
+            const bool wantRoadRip = needStage2 && g_config.enableP2GbufferMaterials &&
+                                     (g_config.p2RoadMicroNormal > 0.005f) && (g_stage3GI.GetLiveRainLevel() > 0.005f);
+            ScopedRoadVSCBGuard roadGuard(ctx, wantRoadRip);
+            TrackDrawCall(ctx, VertexCount);
+            oDraw(ctx, VertexCount, StartVertexLocation);
+            return;
+        } else if (g_currentPSRole == PSRole::MainFog) {
+            if (needStage3) {
+                g_inInternalCall = true;
+                g_stage3GI.CaptureFrustumAtMainFog(ctx);
+                g_inInternalCall = false;
+            }
+            if (g_vpCurrentlyShifted) {
+                ReconcileDlssViewports(ctx, false, true);
                 TrackDrawCall(ctx, VertexCount);
                 oDraw(ctx, VertexCount, StartVertexLocation);
-                if (enhanced) {
-                    ctx->PSSetShaderResources(0, 1, &origHdr);
-                }
-                origHdr->Release();
+                ReconcileDlssViewports(ctx, false, false);
                 return;
+            }
+        } else if (g_currentPSRole == PSRole::PreAAPrepare) {
+            g_stage3GI.MarkRanPreAAThisFrame();
+            if (needStage3 && g_stage3GI.HasCapturedGBuffer() && !g_stage3GI.RanThisFrame()) {
+                ID3D11ShaderResourceView* origHdr = nullptr;
+                ctx->PSGetShaderResources(0, 1, &origHdr);
+                if (origHdr) {
+                    g_inInternalCall = true;
+                    ID3D11ShaderResourceView* enhanced = g_stage3GI.ExecuteBeforeTonemap(ctx, origHdr, g_config, g_frameNumber, &g_dxrEngine);
+                    g_inInternalCall = false;
+                    if (enhanced) {
+                        if (!g_loggedPreAAInject) {
+                            g_loggedPreAAInject = true;
+                            Logger::Info("Stage3GI V20.1: Pre-AA Stage-3 injection ACTIVE at a7d091c8 (BEFORE SMAA + Native TAA!) — Zero Foliage/Lamp/Fence Shimmer!");
+                        }
+                        ctx->PSSetShaderResources(0, 1, &enhanced);
+                    }
+                    TrackDrawCall(ctx, VertexCount);
+                    oDraw(ctx, VertexCount, StartVertexLocation);
+                    if (enhanced) {
+                        ctx->PSSetShaderResources(0, 1, &origHdr);
+                    }
+                    origHdr->Release();
+                    return;
+                }
             }
         } else if (g_currentPSRole == PSRole::MainTonemap || isFallbackTonemap) {
             const bool isKnownOvTonemap = (g_currentPSRole == PSRole::MainTonemap);
@@ -756,14 +1384,22 @@ void STDMETHODCALLTYPE hkDraw(ID3D11DeviceContext* ctx, UINT VertexCount, UINT S
                 if (!isKnownOvTonemap && g_currentPSRole != PSRole::AutoTonemap) {
                     RecordAutoDiscoveredTonemapPS(ctx, hdrSlot, g_stage3GI.GetCapturedWidth(), g_stage3GI.GetCapturedHeight());
                 }
-                g_inInternalCall = true;
-                ID3D11ShaderResourceView* enhanced = g_stage3GI.ExecuteBeforeTonemap(ctx, origHdr, g_config, g_frameNumber, &g_dxrEngine);
-                g_inInternalCall = false;
+                ID3D11ShaderResourceView* enhanced = nullptr;
+                if (needDlss) {
+                    g_inInternalCall = true;
+                    g_dlssEngine.SnapshotHwDepth(ctx);
+                    g_inInternalCall = false;
+                }
+                if (needStage3 && origHdr) {
+                    g_inInternalCall = true;
+                    enhanced = g_stage3GI.ExecuteBeforeTonemap(ctx, origHdr, g_config, g_frameNumber, &g_dxrEngine);
+                    g_inInternalCall = false;
+                }
 
                 ID3D11ShaderResourceView* origT15 = nullptr;
                 ID3D11SamplerState*       origS15 = nullptr;
-                ID3D11ShaderResourceView* tonySRV = isKnownOvTonemap ? g_stage3GI.GetTonyLUTSRV() : nullptr;
-                ID3D11SamplerState*       tonySmp = isKnownOvTonemap ? g_stage3GI.GetLinearClampSampler() : nullptr;
+                ID3D11ShaderResourceView* tonySRV = (isKnownOvTonemap && g_config.enabled) ? g_stage3GI.GetTonyLUTSRV() : nullptr;
+                ID3D11SamplerState*       tonySmp = (isKnownOvTonemap && g_config.enabled) ? g_stage3GI.GetLinearClampSampler() : nullptr;
                 if (tonySRV && tonySmp) {
                     ctx->PSGetShaderResources(15, 1, &origT15);
                     ctx->PSGetSamplers(15, 1, &origS15);
@@ -788,42 +1424,39 @@ void STDMETHODCALLTYPE hkDraw(ID3D11DeviceContext* ctx, UINT VertexCount, UINT S
                 return;
             }
         }
-    } else if (!g_inInternalCall && ctx == g_context && g_currentPSRole == PSRole::MainTonemap && g_config.enabled) {
-        ID3D11ShaderResourceView* tonySRV = g_stage3GI.GetTonyLUTSRV();
-        ID3D11SamplerState*       tonySmp = g_stage3GI.GetLinearClampSampler();
-        if (tonySRV && tonySmp) {
-            ID3D11ShaderResourceView* origT15 = nullptr;
-            ID3D11SamplerState*       origS15 = nullptr;
-            ctx->PSGetShaderResources(15, 1, &origT15);
-            ctx->PSGetSamplers(15, 1, &origS15);
-            ctx->PSSetShaderResources(15, 1, &tonySRV);
-            ctx->PSSetSamplers(15, 1, &tonySmp);
-            TrackDrawCall(ctx, VertexCount);
-            oDraw(ctx, VertexCount, StartVertexLocation);
-            ctx->PSSetShaderResources(15, 1, &origT15);
-            ctx->PSSetSamplers(15, 1, &origS15);
-            if (origT15) origT15->Release();
-            if (origS15) origS15->Release();
-            return;
-        }
     }
+    ScopedFsUnshiftGuard fsUnshift((!g_inInternalCall && ctx == g_context) ? ctx : nullptr, VertexCount);
     TrackDrawCall(ctx, VertexCount);
     oDraw(ctx, VertexCount, StartVertexLocation);
 }
 
 void STDMETHODCALLTYPE hkDrawIndexedInstanced(ID3D11DeviceContext* ctx, UINT IndexCountPerInstance, UINT InstanceCount,
                                               UINT StartIndexLocation, INT BaseVertexLocation, UINT StartInstanceLocation) {
-    if (!g_inInternalCall && ctx == g_context && g_config.enabled) {
-        if (g_config.enableStage3GI && g_currentPSRole == PSRole::FoliageWorld && !g_stage3GI.HasCapturedCamPosThisFrame()) {
+    const bool needStage3 = g_config.enabled && g_config.enableStage3GI;
+    const bool needStage2 = g_config.enabled && g_config.enableShaderOverrides;
+    if (!g_inInternalCall && ctx == g_context && (needStage3 || needStage2)) {
+        if (g_currentPSRole == PSRole::FoliageWorld && !g_stage3GI.HasCapturedCamPosThisFrame()) {
             g_inInternalCall = true;
             g_stage3GI.CaptureWorldCameraAtFoliage(ctx);
             g_inInternalCall = false;
-        } else if (g_currentPSRole == PSRole::P2GbufferMaterial && g_config.enableP2GbufferMaterials && g_stage2CB) {
-            ctx->PSSetConstantBuffers(13, 1, &g_stage2CB);
-            if (g_stage3GI.GetLiveRainLevel() > 0.005f) {
-                g_stage3GI.BindComposeCBToSlot(ctx, 11);
-                g_stage3GI.BindWorldCamCBToSlot(ctx, 12);
+        } else if (g_currentPSRole == PSRole::P2RoadRipple) {
+            const UINT totalElems = IndexCountPerInstance * InstanceCount;
+            if (needStage3 && !g_stage3GI.HasCapturedRoadViewThisFrame() && totalElems >= 120u) {
+                g_inInternalCall = true;
+                g_stage3GI.CaptureRoadViewMatrixOnce(ctx, totalElems);
+                g_inInternalCall = false;
             }
+            const bool wantRoadRip = needStage2 && g_config.enableP2GbufferMaterials &&
+                                     (g_config.p2RoadMicroNormal > 0.005f) && (g_stage3GI.GetLiveRainLevel() > 0.005f);
+            ScopedRoadVSCBGuard roadGuard(ctx, wantRoadRip);
+            if (g_dxrEngine.IsDumpingThisFrame()) {
+                g_inInternalCall = true;
+                g_dxrEngine.InspectDrawForDump(ctx, g_tracker, IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation);
+                g_inInternalCall = false;
+            }
+            TrackDrawCall(ctx, totalElems);
+            oDrawIndexedInstanced(ctx, IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
+            return;
         }
     }
     if (!g_inInternalCall && ctx == g_context && g_dxrEngine.IsDumpingThisFrame()) {
@@ -837,10 +1470,18 @@ void STDMETHODCALLTYPE hkDrawIndexedInstanced(ID3D11DeviceContext* ctx, UINT Ind
 
 void STDMETHODCALLTYPE hkClearDepthStencilView(ID3D11DeviceContext* ctx, ID3D11DepthStencilView* pDSV,
                                                UINT ClearFlags, FLOAT Depth, UINT8 Stencil) {
-    if (!g_inInternalCall && ctx == g_context && pDSV && NeedsStage1DepthCapture()) {
-        g_inInternalCall = true;
-        g_depthCap.OnBeforeClearDSV(ctx, pDSV, ClearFlags);
-        g_inInternalCall = false;
+    if (!g_inInternalCall && ctx == g_context && pDSV) {
+        // V22.4: If scene depth was already drawn to this frame and is about to be cleared, snapshot it first!
+        if (!g_jrdevoDetected && g_config.dlssMode > 0 && g_dlssEngine.IsReady() &&
+            !g_dlssEngine.HasHwDepthSnapThisFrame() && g_dlssEngine.HasRecordedAnyMvpThisFrame() &&
+            (ClearFlags & D3D11_CLEAR_DEPTH)) {
+            ID3D11Resource* dRes = nullptr;
+            pDSV->GetResource(&dRes);
+            if (dRes) {
+                TrySnapshotDlssDepthBeforeDiscard(ctx, dRes, "ClearDSV");
+                dRes->Release();
+            }
+        }
     }
     oClearDepthStencilView(ctx, pDSV, ClearFlags, Depth, Stencil);
 }
@@ -865,14 +1506,27 @@ void InitGraphicsForSwapChain(IDXGISwapChain* sc) {
     g_mainSwapChain = sc;
     g_device = dev;
     g_context = ctx;
+    if (g_context1) { g_context1->Release(); g_context1 = nullptr; }
+    g_context->QueryInterface(__uuidof(ID3D11DeviceContext1), (void**)&g_context1);
 
     DXGI_SWAP_CHAIN_DESC desc{};
     sc->GetDesc(&desc);
     g_hwnd = desc.OutputWindow;
+    g_bbW = desc.BufferDesc.Width;
+    g_bbH = desc.BufferDesc.Height;
+    g_bbFmt = desc.BufferDesc.Format;
+    {
+        ID3D11Texture2D* bbInit = nullptr;
+        if (SUCCEEDED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&bbInit)) && bbInit) {
+            D3D11_TEXTURE2D_DESC bd{};
+            bbInit->GetDesc(&bd);
+            g_bbTexPtr = (void*)bbInit;
+            g_bbW = bd.Width; g_bbH = bd.Height; g_bbFmt = bd.Format;
+            bbInit->Release();
+        }
+    }
 
     g_inInternalCall = true;
-    g_depthCap.Init(g_device);
-    g_depthCap.OnResize(desc.BufferDesc.Width, desc.BufferDesc.Height);
 
     // Create dynamic constant buffer for real-time Stage-2 Home menu sliders (bound at register(b13))
     {
@@ -891,6 +1545,10 @@ void InitGraphicsForSwapChain(IDXGISwapChain* sc) {
         g_pipelineReady = true;
     }
     g_stage3GI.Init(g_device, g_dllDir);
+    UpdateJRDevoCoopState();
+    if (!g_jrdevoDetected) {
+        g_dlssEngine.Init(g_device, g_dllDir);
+    }
     if (g_config.enableHardwareDXR) {
         g_dxrEngine.Init(g_device, g_context, g_dllDir);
     } else {
@@ -899,6 +1557,7 @@ void InitGraphicsForSwapChain(IDXGISwapChain* sc) {
     if (g_hwnd) {
         g_overlay.Init(g_hwnd, g_device, g_context, g_dllDir);
     }
+    UpdateJRDevoCoopState();
     g_inInternalCall = false;
 
     // Hook Device & Context vtables if not already hooked
@@ -921,36 +1580,50 @@ void InitGraphicsForSwapChain(IDXGISwapChain* sc) {
     }
     if (!g_contextHooked) {
         void* pPSSet = GetVTableEntry(g_context, 9);
+        void* pPSSetSamp = GetVTableEntry(g_context, 10);
         void* pDrawIdx = GetVTableEntry(g_context, 12);
         void* pDraw = GetVTableEntry(g_context, 13);
         void* pDrawIdxInst = GetVTableEntry(g_context, 20);
         void* pOMSetRT = GetVTableEntry(g_context, 33);
+        void* pRSSetVP = GetVTableEntry(g_context, 44);
         void* pClearDSV = GetVTableEntry(g_context, 53);
         if (pPSSet && MH_CreateHook(pPSSet, (void*)&hkPSSetShader, (void**)&oPSSetShader) == MH_OK) MH_EnableHook(pPSSet);
+        if (pPSSetSamp && MH_CreateHook(pPSSetSamp, (void*)&hkPSSetSamplers, (void**)&oPSSetSamplers) == MH_OK) MH_EnableHook(pPSSetSamp);
         if (pDrawIdx && MH_CreateHook(pDrawIdx, (void*)&hkDrawIndexed, (void**)&oDrawIndexed) == MH_OK) MH_EnableHook(pDrawIdx);
         if (pDraw && MH_CreateHook(pDraw, (void*)&hkDraw, (void**)&oDraw) == MH_OK) MH_EnableHook(pDraw);
+        if (pDrawIdxInst && MH_CreateHook(pDrawIdxInst, (void*)&hkDrawIndexedInstanced, (void**)&oDrawIndexedInstanced) == MH_OK) MH_EnableHook(pDrawIdxInst);
         if (pOMSetRT && MH_CreateHook(pOMSetRT, (void*)&hkOMSetRenderTargets, (void**)&oOMSetRenderTargets) == MH_OK) MH_EnableHook(pOMSetRT);
+        if (pRSSetVP && MH_CreateHook(pRSSetVP, (void*)&hkRSSetViewports, (void**)&oRSSetViewports) == MH_OK) MH_EnableHook(pRSSetVP);
         if (pClearDSV && MH_CreateHook(pClearDSV, (void*)&hkClearDepthStencilView, (void**)&oClearDepthStencilView) == MH_OK) MH_EnableHook(pClearDSV);
 
-        // Only hook Map/UpdateSubresource/UpdateSubresource1/Discard/DrawIndexedInstanced if legacy Hardware DXR is explicitly enabled!
-        if (g_config.enableHardwareDXR) {
-            void* pMap = GetVTableEntry(g_context, 14);
-            void* pUpdateSub = GetVTableEntry(g_context, 48);
-            if (pMap && MH_CreateHook(pMap, (void*)&hkMap, (void**)&oMap) == MH_OK) MH_EnableHook(pMap);
-            if (pDrawIdxInst && MH_CreateHook(pDrawIdxInst, (void*)&hkDrawIndexedInstanced, (void**)&oDrawIndexedInstanced) == MH_OK) MH_EnableHook(pDrawIdxInst);
-            if (pUpdateSub && MH_CreateHook(pUpdateSub, (void*)&hkUpdateSubresource, (void**)&oUpdateSubresource) == MH_OK) MH_EnableHook(pUpdateSub);
-
+        // V22.3: ALWAYS hook ID3D11DeviceContext1 DiscardResource(117) / DiscardView(118) / DiscardView1(133)
+        // (~3 calls/frame, 0.000ms overhead) so hardware depth is ALWAYS snapshotted BEFORE ETS2 discards it!
+        {
             ID3D11DeviceContext1* ctx1 = nullptr;
             if (SUCCEEDED(g_context->QueryInterface(__uuidof(ID3D11DeviceContext1), (void**)&ctx1)) && ctx1) {
-                void* pUpdateSub1 = GetVTableEntry(ctx1, 116);
-                void* pDiscardRes = GetVTableEntry(ctx1, 117);
-                if (pUpdateSub1 && MH_CreateHook(pUpdateSub1, (void*)&hkUpdateSubresource1, (void**)&oUpdateSubresource1) == MH_OK) MH_EnableHook(pUpdateSub1);
-                if (pDiscardRes && MH_CreateHook(pDiscardRes, (void*)&hkDiscardResource, (void**)&oDiscardResource) == MH_OK) MH_EnableHook(pDiscardRes);
+                void* pDiscardRes   = GetVTableEntry(ctx1, 117);
+                void* pDiscardView  = GetVTableEntry(ctx1, 118);
+                void* pDiscardView1 = GetVTableEntry(ctx1, 133);
+                if (pDiscardRes   && MH_CreateHook(pDiscardRes,   (void*)&hkDiscardResource, (void**)&oDiscardResource) == MH_OK) MH_EnableHook(pDiscardRes);
+                if (pDiscardView  && MH_CreateHook(pDiscardView,  (void*)&hkDiscardView,     (void**)&oDiscardView)     == MH_OK) MH_EnableHook(pDiscardView);
+                if (pDiscardView1 && MH_CreateHook(pDiscardView1, (void*)&hkDiscardView1,    (void**)&oDiscardView1)    == MH_OK) MH_EnableHook(pDiscardView1);
+
+                // Only hook Map/UpdateSubresource/UpdateSubresource1 if legacy Hardware DXR is explicitly enabled!
+                if (g_config.enableHardwareDXR) {
+                    void* pMap = GetVTableEntry(g_context, 14);
+                    void* pUpdateSub = GetVTableEntry(g_context, 48);
+                    void* pUpdateSub1 = GetVTableEntry(ctx1, 116);
+                    if (pMap && MH_CreateHook(pMap, (void*)&hkMap, (void**)&oMap) == MH_OK) MH_EnableHook(pMap);
+                    if (pUpdateSub && MH_CreateHook(pUpdateSub, (void*)&hkUpdateSubresource, (void**)&oUpdateSubresource) == MH_OK) MH_EnableHook(pUpdateSub);
+                    if (pUpdateSub1 && MH_CreateHook(pUpdateSub1, (void*)&hkUpdateSubresource1, (void**)&oUpdateSubresource1) == MH_OK) MH_EnableHook(pUpdateSub1);
+                    Logger::Info("Hooked ID3D11DeviceContext1 with Pre-Discard Depth + legacy Hardware DXR hooks.");
+                } else {
+                    Logger::Info("Hooked ID3D11DeviceContext1 minimal Pure-DX11 path (PSSetShader/Draw/OMSetRT/ClearDSV/Discard* — ZERO CB hook overhead!).");
+                }
                 ctx1->Release();
+            } else {
+                Logger::Warn("ID3D11DeviceContext1 unavailable — DiscardView pre-snapshot hook skipped.");
             }
-            Logger::Info("Hooked ID3D11DeviceContext1 with legacy Hardware DXR hooks.");
-        } else {
-            Logger::Info("Hooked ID3D11DeviceContext minimal Pure-DX11 path (PSSetShader/Draw/OMSetRT/ClearDSV only — ZERO CB hook overhead!).");
         }
         g_contextHooked = true;
     }
@@ -970,12 +1643,16 @@ void HandleFramePresent(IDXGISwapChain* sc, UINT Flags) {
         float dt = std::chrono::duration<float>(now - g_lastFrameTime).count();
         g_lastFrameTime = now;
         if (dt > 0.0005f && dt < 0.5f) {
+            g_lastFrameDt = dt;
             g_smoothedFps = g_smoothedFps * 0.9f + (1.0f / dt) * 0.1f;
         }
 
+        // V22.4: Gate global hotkeys strictly on game window foreground focus!
+        const bool winFocused = IsMainWindowFocused();
+
         // Hotkey F8: Phase-1 DXR 1-frame 3D G-Buffer geometry + Vertex Shader + Matrix dumper!
         static bool f8DownPrev = false;
-        bool f8Down = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
+        bool f8Down = winFocused && ((GetAsyncKeyState(VK_F8) & 0x8000) != 0);
         if (f8Down && !f8DownPrev) {
             g_dxrEngine.RequestGeometryDump();
         }
@@ -983,7 +1660,7 @@ void HandleFramePresent(IDXGISwapChain* sc, UINT Flags) {
 
         // Hotkey F9: live reload BOTH post-pipeline shaders AND native ETS2 overrides/*.hlsl!
         static bool f9DownPrev = false;
-        bool f9Down = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
+        bool f9Down = winFocused && ((GetAsyncKeyState(VK_F9) & 0x8000) != 0);
         if (f9Down && !f9DownPrev) {
             g_inInternalCall = true;
             g_pipeline.ReloadAllShaders();
@@ -995,13 +1672,40 @@ void HandleFramePresent(IDXGISwapChain* sc, UINT Flags) {
 
         // Hotkey F10: quick master enable toggle (instant before/after comparison)
         static bool f10DownPrev = false;
-        bool f10Down = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
+        bool f10Down = winFocused && ((GetAsyncKeyState(VK_F10) & 0x8000) != 0);
         if (f10Down && !f10DownPrev) {
             g_config.enabled = !g_config.enabled;
         }
         f10DownPrev = f10Down;
 
-        // Run main lighting pipeline if not already injected mid-frame
+        // Hotkey End (when external JRDevo dinput8.dll is NOT present): cycle Off -> DLAA -> DLSS -> Built-in 6-DOF TAA/TAAU!
+        if (!g_jrdevoDetected) {
+            static bool endDownPrev = false;
+            bool endDown = winFocused && ((GetAsyncKeyState(VK_END) & 0x8000) != 0);
+            if (endDown && !endDownPrev) {
+                g_config.dlssMode = (g_config.dlssMode + 1) % 4;
+                g_dlssEngine.ResetHistory();
+                Logger::Info("V22.4 Hotkey [End]: Built-in AA/Upscale mode -> %d (0=Off, 1=DLAA, 2=DLSS, 3=6-DOF TAA/TAAU)", g_config.dlssMode);
+            }
+            endDownPrev = endDown;
+        }
+
+        if (!g_jrdevoCheckedLate && g_frameNumber >= 30u) {
+            g_jrdevoCheckedLate = true;
+            UpdateJRDevoCoopState();
+        }
+
+        // Restore unshifted viewport before post-process/overlay if anything left it shifted
+        if (g_vpCurrentlyShifted) {
+            ReconcileDlssViewports(g_context, false, true);
+        }
+
+        // Refresh backbuffer identity for next frame's Final Scale Blit detector
+        if (EnsureBackbufferRTV(sc, nullptr)) {
+            // (g_bbTexPtr / g_bbW / g_bbH / g_bbFmt refreshed)
+        }
+
+        // Run optional lazy HDR/CAS pipeline if enabled
         if (!g_injectedThisFrame) {
             RunLightingPipelineOnSwapChain(sc, dt);
         }
@@ -1009,9 +1713,19 @@ void HandleFramePresent(IDXGISwapChain* sc, UINT Flags) {
         // Render ImGui overlay on top of final backbuffer
         if (g_overlay.IsVisible() && EnsureBackbufferRTV(sc, nullptr)) {
             g_inInternalCall = true;
-            g_overlay.Render(g_device, g_context, g_bbRTV, g_config, g_tracker, g_depthCap, g_stage3GI, g_dxrEngine, g_pipeline, g_smoothedFps);
+            g_overlay.Render(g_device, g_context, g_bbRTV, g_config, g_tracker, g_stage3GI, g_dlssEngine, g_dxrEngine, g_pipeline, g_smoothedFps);
             g_inInternalCall = false;
         }
+
+        // Track previous frame's main scene G-Buffer dimensions for mirror/rain-reflection guard
+        if (g_sawMainGBufThisFrame && g_sceneRenderW >= 640 && g_sceneRenderH >= 360) {
+            g_prevMainRenderW = g_sceneRenderW;
+            g_prevMainRenderH = g_sceneRenderH;
+            g_smallerGbufFrames = 0;
+        } else {
+            g_smallerGbufFrames = std::min(g_smallerGbufFrames + 1, 10);
+        }
+        g_sawMainGBufThisFrame = false;
 
         // Advance frame trackers & push latest Home menu sliders to Stage-2/3 native shaders (b13) for next frame!
         g_inInternalCall = true;
@@ -1020,7 +1734,24 @@ void HandleFramePresent(IDXGISwapChain* sc, UINT Flags) {
         }
         UpdateStage2ConstantBuffer(g_context);
         g_stage3GI.EndFrameReleaseRefs();
-        g_isTonemapTargetBound = false;
+        g_isTonemapTargetBound    = false;
+        g_isBackbufferBound       = false;
+        g_isMainGBufferJitterPass = false;
+        g_isMainSceneJitterPass   = false;
+        g_vpCurrentlyShifted      = false;
+        g_jitterAppliedThisFrame  = false;
+        g_dlssFinalBlitAttempted  = false;
+        g_sceneDepthTexPtr        = nullptr;
+        if (!g_jrdevoDetected) {
+            g_dlssEngine.BeginFrame(g_config, g_context, g_context1);
+        }
+        const bool dlssJit = ShouldApplyDlssJitter();
+        g_activeMipLodBias = (!g_jrdevoDetected && dlssJit) ? g_dlssEngine.GetDesiredMipLodBias(g_config) : 0.0f;
+        g_stage3GI.SetExternalJitterActive(g_jrdevoDetected || dlssJit);
+        g_stage3GI.SetSubpixelJitter(dlssJit ? g_dlssEngine.GetJitterX() : 0.0f,
+                                     dlssJit ? g_dlssEngine.GetJitterY() : 0.0f,
+                                     dlssJit ? g_dlssEngine.GetPrevJitterX() : 0.0f,
+                                     dlssJit ? g_dlssEngine.GetPrevJitterY() : 0.0f);
         g_frameNumber++;
         if (g_config.enableHardwareDXR) {
             g_dxrEngine.BeginFrame(g_frameNumber);
@@ -1028,7 +1759,6 @@ void HandleFramePresent(IDXGISwapChain* sc, UINT Flags) {
         g_inInternalCall = false;
 
         g_injectedThisFrame = false;
-        g_depthCap.BeginFrame(g_config.depthPassOverride);
         g_tracker.BeginFrame(g_frameNumber);
     }
 }
@@ -1059,6 +1789,10 @@ HRESULT STDMETHODCALLTYPE hkResizeBuffers(IDXGISwapChain* sc, UINT BufferCount, 
                                           DXGI_FORMAT NewFormat, UINT SwapChainFlags) {
     if (sc == g_mainSwapChain) {
         g_inInternalCall = true;
+        if (g_context) {
+            g_context->OMSetRenderTargets(0, nullptr, nullptr);
+        }
+        g_stage3GI.EndFrameReleaseRefs();
         ReleaseBackbufferRTV();
         g_inInternalCall = false;
     }
@@ -1068,8 +1802,30 @@ HRESULT STDMETHODCALLTYPE hkResizeBuffers(IDXGISwapChain* sc, UINT BufferCount, 
     if (SUCCEEDED(hr) && sc == g_mainSwapChain && g_pipelineReady) {
         DXGI_SWAP_CHAIN_DESC desc{};
         sc->GetDesc(&desc);
+        g_bbW = desc.BufferDesc.Width;
+        g_bbH = desc.BufferDesc.Height;
+        g_bbFmt = desc.BufferDesc.Format;
+        g_bbTexPtr = nullptr;
+        {
+            ID3D11Texture2D* bbNew = nullptr;
+            if (SUCCEEDED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&bbNew)) && bbNew) {
+                D3D11_TEXTURE2D_DESC bd{};
+                bbNew->GetDesc(&bd);
+                g_bbTexPtr = (void*)bbNew;
+                g_bbW = bd.Width; g_bbH = bd.Height; g_bbFmt = bd.Format;
+                bbNew->Release();
+            }
+        }
+        g_sceneDepthTexPtr = nullptr;
+        g_sceneRenderW = g_sceneRenderH = 0;
+        g_prevMainRenderW = g_prevMainRenderH = 0;
+        g_smallerGbufFrames = 0;
+        g_vpCurrentlyShifted = false;
+        g_gameVPCount = 0;
+        g_activeMipLodBias = 0.0f;
         g_inInternalCall = true;
-        g_depthCap.OnResize(desc.BufferDesc.Width, desc.BufferDesc.Height);
+        g_stage3GI.ResetHistory();
+        g_dlssEngine.ResetHistory();
         g_pipeline.OnResize(desc.BufferDesc.Width, desc.BufferDesc.Height, desc.BufferDesc.Format);
         g_inInternalCall = false;
     }
@@ -1122,13 +1878,15 @@ void D3D11Hooks::Shutdown() {
         g_mhInitialized = false;
     }
     g_overlay.Shutdown();
+    ClearBiasedSamplerCache();
     ReleaseBackbufferRTV();
     if (g_stage2CB) { g_stage2CB->Release(); g_stage2CB = nullptr; }
     g_dxrEngine.Shutdown();
+    g_dlssEngine.Shutdown();
     g_stage3GI.Shutdown();
     g_pipeline.Shutdown();
-    g_depthCap.Shutdown();
     g_tracker.Shutdown();
+    if (g_context1) { g_context1->Release(); g_context1 = nullptr; }
     if (g_context) { g_context->Release(); g_context = nullptr; }
     if (g_device) { g_device->Release(); g_device = nullptr; }
     g_mainSwapChain = nullptr;

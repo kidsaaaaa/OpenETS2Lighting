@@ -12,6 +12,7 @@ Texture2D g_tex2 : register(t2);
 float4 PS_LumInit(VSOut i) : SV_Target {
     // Center-weighted log-luminance (focuses more on road ahead & less on bright sky edges)
     float3 c = g_tex0.SampleLevel(g_linearClamp, i.uv, 0).rgb;
+    if (g_flags0.z > 0.5) c = SRGBToLinear(c);
     float lum = max(Luminance(c), 1e-4);
     float2 centered = i.uv * 2.0 - 1.0;
     float weight = lerp(0.55, 1.35, saturate(1.0 - dot(centered, centered) * 0.65));
@@ -66,10 +67,20 @@ float4 PS_BloomBright(VSOut i) : SV_Target {
     expScale *= exp2(g_hdrParams0.z);
 
     // 4-tap Karis-weighted average to kill single-pixel specular fireflies
-    float3 c0 = g_tex0.SampleLevel(g_linearClamp, i.uv + float2(-t.x, -t.y), 0).rgb * expScale;
-    float3 c1 = g_tex0.SampleLevel(g_linearClamp, i.uv + float2( t.x, -t.y), 0).rgb * expScale;
-    float3 c2 = g_tex0.SampleLevel(g_linearClamp, i.uv + float2(-t.x,  t.y), 0).rgb * expScale;
-    float3 c3 = g_tex0.SampleLevel(g_linearClamp, i.uv + float2( t.x,  t.y), 0).rgb * expScale;
+    float3 c0 = g_tex0.SampleLevel(g_linearClamp, i.uv + float2(-t.x, -t.y), 0).rgb;
+    float3 c1 = g_tex0.SampleLevel(g_linearClamp, i.uv + float2( t.x, -t.y), 0).rgb;
+    float3 c2 = g_tex0.SampleLevel(g_linearClamp, i.uv + float2(-t.x,  t.y), 0).rgb;
+    float3 c3 = g_tex0.SampleLevel(g_linearClamp, i.uv + float2( t.x,  t.y), 0).rgb;
+    if (g_flags0.z > 0.5) {
+        c0 = SRGBToLinear(c0);
+        c1 = SRGBToLinear(c1);
+        c2 = SRGBToLinear(c2);
+        c3 = SRGBToLinear(c3);
+    }
+    c0 *= expScale;
+    c1 *= expScale;
+    c2 *= expScale;
+    c3 *= expScale;
 
     c0 = SoftThreshold(min(c0, 12.0), g_bloomParams.x, g_bloomParams.y);
     c1 = SoftThreshold(min(c1, 12.0), g_bloomParams.x, g_bloomParams.y);
@@ -207,10 +218,27 @@ float3 ApplyColorGrade(float3 c) {
 }
 
 float4 PS_TonemapCombine(VSOut i) : SV_Target {
-    float3 hdr = g_tex0.SampleLevel(g_pointClamp, i.uv, 0).rgb;
+    float3 raw = g_tex0.SampleLevel(g_pointClamp, i.uv, 0).rgb;
+
+    if ((int)round(g_flags1.w) == 5) {
+        float3 bl = g_tex1.SampleLevel(g_linearClamp, i.uv, 0).rgb;
+        if (g_flags0.z > 0.5) bl = LinearToSRGB(bl);
+        return float4(saturate(bl), 1.0);
+    }
+    if (g_flags1.y > 0.5) {
+        float splitX = g_flags1.z;
+        if (abs(i.uv.x - splitX) < g_resolution.z * 1.5) {
+            return float4(1.0, 0.85, 0.25, 1.0);
+        }
+        if (i.uv.x < splitX) {
+            return float4(saturate(raw), 1.0);
+        }
+    }
+
+    float3 hdr = (g_flags0.z > 0.5) ? SRGBToLinear(raw) : raw;
 
     if (g_hdrParams0.x < 0.5) {
-        return float4(saturate(hdr), 1.0);
+        return float4(saturate(raw), 1.0);
     }
 
     float exposure = (g_hdrParams0.y > 0.5) ? g_tex2.SampleLevel(g_pointClamp, float2(0.5, 0.5), 0).r : 1.0;
@@ -228,7 +256,6 @@ float4 PS_TonemapCombine(VSOut i) : SV_Target {
     // while true HDR highlights (>1.0) roll off smoothly like cinema film!
     int mode = (int)round(g_gradeParams.x);
     if (mode == 0) {
-        // Gentle filmic ACES blend (preserves natural whites without turning bright skies/walls muddy)
         float3 acesWhite = max(TonemapACES(float3(1.6, 1.6, 1.6)), 1e-4);
         col = saturate(TonemapACES(col) / acesWhite);
     } else if (mode == 1) {
@@ -241,5 +268,8 @@ float4 PS_TonemapCombine(VSOut i) : SV_Target {
         col = saturate((col / (1.0 + col)) * ((1.0 + w) / w));
     }
 
+    if (g_flags0.z > 0.5) {
+        col = LinearToSRGB(col);
+    }
     return float4(saturate(col), 1.0);
 }

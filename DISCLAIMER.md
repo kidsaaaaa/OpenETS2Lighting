@@ -31,6 +31,9 @@ OpenETS2Lighting 是独立的社区开源图形项目，**不隶属于、也未�
 - **MinHook** — BSD 2-Clause（见 `third_party/minhook/LICENSE.txt`）
 - **Tony McMapface LUT** — MIT（见 `third_party/tony_mc_mapface/LICENSE-MIT`）
 - **stb_image.h** — 公有领域 / MIT 双许可
+- **JRDevo ETS2/ATS DLAA-DLSS Injection (`third_party/jrdevo_dlaa/`)** — **PolyForm Noncommercial License 1.0.0**（`Required Notice: Copyright (c) 2026 JRDevo`，仅限非商业用途，见 [LICENSE_JRDEVO_POLYFORM.md](LICENSE_JRDEVO_POLYFORM.md) 与 [THIRD_PARTY_JRDEVO.md](THIRD_PARTY_JRDEVO.md)）
+- **NVIDIA DLSS / NGX SDK** — 专有许可（NVIDIA RTX SDKs License）。本仓库**不包含、不重分发**任何 NVIDIA SDK 头文件或 `nvngx_dlss.dll` 二进制文件；如需从源码编译 DLSS 4 支持，请自行从官方 [NVIDIA/DLSS](https://github.com/NVIDIA/DLSS) 获取头文件，并在运行时自备 `nvngx_dlss.dll`。
+  > This software contains source code provided by NVIDIA Corporation.
 
 ## 无担保
 

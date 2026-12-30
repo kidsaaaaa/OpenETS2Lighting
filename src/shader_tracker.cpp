@@ -1,5 +1,6 @@
 #include "shader_tracker.h"
 #include "logger.h"
+#include "dxbc_cache.h"
 #include "embedded_shaders.h"
 #include "embedded_overrides.h"
 #include <d3dcompiler.h>
@@ -13,18 +14,22 @@ void ShaderTracker::Init(const std::wstring& dllDir) {
     m_dllDir = dllDir;
     m_overrideDir = dllDir + L"\\open_lighting\\overrides";
     m_dumpDir = dllDir + L"\\open_lighting\\dump";
+    m_cacheDir = dllDir + L"\\open_lighting\\cache";
     CreateDirectoryW((dllDir + L"\\open_lighting").c_str(), nullptr);
     CreateDirectoryW(m_overrideDir.c_str(), nullptr);
     CreateDirectoryW(m_dumpDir.c_str(), nullptr);
+    CreateDirectoryW(m_cacheDir.c_str(), nullptr);
 }
 
 void ShaderTracker::Shutdown() {
     std::lock_guard<std::mutex> lock(m_mutex);
-    InterlockedExchange(&m_fastOverrideCount, 0);
+    m_fastOverrideCounts[0] = 0;
+    m_fastOverrideCounts[1] = 0;
+    m_fastOverrideActive.store(0, std::memory_order_release);
     InterlockedExchange(&m_autoTonemapCount, 0);
     m_mainComposeRainyPS = nullptr;
     m_mainComposeSunnyPS = nullptr;
-    m_mainComposeAltPS = nullptr;
+    m_mainComposeNonPlanarRainPS = nullptr;
     m_mainFogPS = nullptr;
     m_mainTonemapOffPS = nullptr;
     m_mainTonemapOnPS = nullptr;
@@ -34,28 +39,37 @@ void ShaderTracker::Shutdown() {
     m_foliageWorldPS1 = nullptr;
     m_foliageWorldPS2 = nullptr;
     m_preAAPreparePS  = nullptr;
+    m_finalScaleBlitPS = nullptr;
     InterlockedExchange(&m_p2GbufferCount, 0);
+    InterlockedExchange(&m_roadRippleCount, 0);
     for (auto& kv : m_shaders) {
         if (kv.second.overridePS) {
             kv.second.overridePS->Release();
             kv.second.overridePS = nullptr;
         }
     }
+    for (ID3D11PixelShader* ps : m_retiredOverrides) {
+        if (ps) ps->Release();
+    }
+    m_retiredOverrides.clear();
     m_shaders.clear();
     m_currentPasses.clear();
     m_lastCapturedPasses.clear();
 }
 
 void ShaderTracker::RebuildFastOverrideTableLocked() {
+    const int cur = m_fastOverrideActive.load(std::memory_order_relaxed);
+    const int next = 1 - cur;
     long count = 0;
     for (const auto& kv : m_shaders) {
         if (kv.second.overridePS && count < (long)kMaxFastOverrides) {
-            m_fastOverrides[count].orig = kv.first;
-            m_fastOverrides[count].repl = kv.second.overridePS;
+            m_fastOverrides[next][count].orig = kv.first;
+            m_fastOverrides[next][count].repl = kv.second.overridePS;
             count++;
         }
     }
-    InterlockedExchange(&m_fastOverrideCount, count);
+    m_fastOverrideCounts[next] = count;
+    m_fastOverrideActive.store(next, std::memory_order_release);
 }
 
 std::string ShaderTracker::ComputeDXBCHash(const void* bytecode, size_t length) {
@@ -134,9 +148,9 @@ bool ShaderTracker::CheckAndCompileOverride(const std::string& hash, ShaderStage
     }
 
     if (embeddedHlsl) {
-        hr = D3DCompile(
-            embeddedHlsl, std::strlen(embeddedHlsl), hash.c_str(),
-            nullptr, nullptr, "main", target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, outBlob, &errBlob);
+        hr = CompileHLSLCached(
+            m_cacheDir, embeddedHlsl, std::strlen(embeddedHlsl), hash.c_str(),
+            "main", target, D3DCOMPILE_OPTIMIZATION_LEVEL3, outBlob, &errBlob);
         if (FAILED(hr)) {
             Logger::Error("Embedded override compile failed for %s: %s",
                           hash.c_str(),
@@ -146,9 +160,9 @@ bool ShaderTracker::CheckAndCompileOverride(const std::string& hash, ShaderStage
         }
         if (errBlob) errBlob->Release();
         if (diskExists) {
-            Logger::Info("Loaded embedded V21.0 HLSL override for %s (skipped older disk file)", hash.c_str());
+            Logger::Info("Loaded embedded V22.4 HLSL override for %s (skipped older disk file)", hash.c_str());
         } else {
-            Logger::Info("Loaded embedded V21.0 HLSL override for %s (%s)", hash.c_str(), target);
+            Logger::Info("Loaded embedded V22.4 HLSL override for %s (%s)", hash.c_str(), target);
         }
         std::lock_guard<std::mutex> lock(m_mutex);
         m_overrideCount++;
@@ -171,12 +185,41 @@ void ShaderTracker::RegisterShader(void* shaderPtr, ShaderStage stage, const voi
 
     std::lock_guard<std::mutex> lock(m_mutex);
     if (stage == ShaderStage::Pixel) {
+        // Clear any stale role bindings if D3D11 recycled this pointer address for a new shader
+        if (m_mainComposeRainyPS == shaderPtr)        m_mainComposeRainyPS = nullptr;
+        if (m_mainComposeSunnyPS == shaderPtr)        m_mainComposeSunnyPS = nullptr;
+        if (m_mainComposeNonPlanarRainPS == shaderPtr) m_mainComposeNonPlanarRainPS = nullptr;
+        if (m_mainFogPS == shaderPtr)                 m_mainFogPS = nullptr;
+        if (m_mainTonemapOffPS == shaderPtr)          m_mainTonemapOffPS = nullptr;
+        if (m_mainTonemapOnPS == shaderPtr)           m_mainTonemapOnPS = nullptr;
+        if (m_mainTonemapZoomPS == shaderPtr)         m_mainTonemapZoomPS = nullptr;
+        if (m_mainTonemapRainPS == shaderPtr)         m_mainTonemapRainPS = nullptr;
+        if (m_mainTonemapSimplePS == shaderPtr)       m_mainTonemapSimplePS = nullptr;
+        if (m_foliageWorldPS1 == shaderPtr)           m_foliageWorldPS1 = nullptr;
+        if (m_foliageWorldPS2 == shaderPtr)           m_foliageWorldPS2 = nullptr;
+        if (m_preAAPreparePS == shaderPtr)            m_preAAPreparePS = nullptr;
+        if (m_finalScaleBlitPS == shaderPtr)          m_finalScaleBlitPS = nullptr;
+        auto erasePtrFromArr = [](void** arr, volatile long& cntRef, void* ptr) {
+            long cnt = cntRef;
+            for (long i = 0; i < cnt; ++i) {
+                if (arr[i] == ptr) {
+                    arr[i] = arr[cnt - 1];
+                    arr[cnt - 1] = nullptr;
+                    InterlockedExchange(&cntRef, cnt - 1);
+                    break;
+                }
+            }
+        };
+        erasePtrFromArr(m_p2GbufferPS, m_p2GbufferCount, shaderPtr);
+        erasePtrFromArr(m_roadRipplePS, m_roadRippleCount, shaderPtr);
+        erasePtrFromArr(m_autoTonemapPS, m_autoTonemapCount, shaderPtr);
+
         if (info.dxbcHash == "24f840f1-e1e252f6-55862bd2-9b53d1c9") {
             m_mainComposeRainyPS = shaderPtr;
         } else if (info.dxbcHash == "6c5eb047-15da8dc7-70ea3bc8-891d3104") {
             m_mainComposeSunnyPS = shaderPtr;
         } else if (info.dxbcHash == "747b5579-2f94fb3e-e7dec3b2-fceefdfd") {
-            m_mainComposeAltPS = shaderPtr;
+            m_mainComposeNonPlanarRainPS = shaderPtr;
         } else if (info.dxbcHash == "99d7c8e7-4e11513a-92b2d1a8-6a6cd104") {
             m_mainFogPS = shaderPtr;
         } else if (info.dxbcHash == "79a2a2f2-8c74cd3a-d72e855d-773f8625") {
@@ -195,6 +238,8 @@ void ShaderTracker::RegisterShader(void* shaderPtr, ShaderStage stage, const voi
             m_foliageWorldPS2 = shaderPtr;
         } else if (info.dxbcHash == "a7d091c8-9f069c86-2f1d45b6-973271c1") {
             m_preAAPreparePS = shaderPtr;
+        } else if (info.dxbcHash == "ef1e816c-156cbe82-897fb01c-544d6bca") {
+            m_finalScaleBlitPS = shaderPtr;
         } else if (
             // V20.2 + V21.0 P2.5 Native ETS2 1.62 Material Overrides (30 shaders covering >2,500 .rfx!)
             // 1. Player Truck Paint (eut2.truckpaint* — 7 variants incl. alpha-cutout & flipflake)
@@ -233,8 +278,10 @@ void ShaderTracker::RegisterShader(void* shaderPtr, ShaderStage stage, const voi
             // 7. European Water (defpost — rivers, lakes & blended streams)
             info.dxbcHash == "342baf55-c28630f7-9b40fef1-e1da0d1e" ||
             info.dxbcHash == "7c426dbc-c722318c-924578b7-c5550775" ||
-            // 8. Automotive & Architectural Glass (transparent MRT — 18 .rfx)
-            info.dxbcHash == "f8ac351d-4440200e-3e8ef573-a3ab0b2d") {
+            // 8. Automotive & Architectural Glass (transparent MRT — ALL 3 variants covering 18/18 .rfx!)
+            info.dxbcHash == "f8ac351d-4440200e-3e8ef573-a3ab0b2d" ||
+            info.dxbcHash == "871b1663-d45f3b72-9b875869-7eadf19c" ||
+            info.dxbcHash == "06a6da24-f77e4f3b-aef1546a-63bfe7a0") {
             long cnt = m_p2GbufferCount;
             bool exists = false;
             for (long i = 0; i < cnt; ++i) {
@@ -244,23 +291,46 @@ void ShaderTracker::RegisterShader(void* shaderPtr, ShaderStage stage, const voi
                 m_p2GbufferPS[cnt] = shaderPtr;
                 InterlockedExchange(&m_p2GbufferCount, cnt + 1);
             }
+            // V21.2: Track the 7 road/terrain defattr shaders separately for zero-latency VS CB0 forwarding!
+            if (info.dxbcHash == "a459050a-de4fdcd9-fa78a174-a7648d7e" ||
+                info.dxbcHash == "97590f0c-06a0bb41-1d0070d4-493d9b2f" ||
+                info.dxbcHash == "ce21bcc7-ff36c27d-aab3e2fa-ad64beb4" ||
+                info.dxbcHash == "18e8e355-8eeac1b5-d475b889-06313532" ||
+                info.dxbcHash == "7b1325b0-8c7c940c-07ba0ca8-da9fec9b" ||
+                info.dxbcHash == "5491a45a-60ecdc52-90ede0b0-2cfb9831" ||
+                info.dxbcHash == "0979e750-067bbe6c-d4dd47e8-e9dbd827") {
+                long rcnt = m_roadRippleCount;
+                bool rex = false;
+                for (long i = 0; i < rcnt; ++i) {
+                    if (m_roadRipplePS[i] == shaderPtr) { rex = true; break; }
+                }
+                if (!rex && rcnt < (long)kMaxRoadRipplePS) {
+                    m_roadRipplePS[rcnt] = shaderPtr;
+                    InterlockedExchange(&m_roadRippleCount, rcnt + 1);
+                }
+            }
         }
     }
     auto it = m_shaders.find(shaderPtr);
-    if (it != m_shaders.end() && it->second.overridePS) {
-        it->second.overridePS->Release();
+    const bool hadOldOverride = (it != m_shaders.end() && it->second.overridePS != nullptr);
+    if (hadOldOverride) {
+        // Defer Release() until render-thread BeginFrame() so concurrent GetOverridePSFast() never sees a dangling ptr
+        m_retiredOverrides.push_back(it->second.overridePS);
+        it->second.overridePS = nullptr;
     }
     m_shaders[shaderPtr] = std::move(info);
-    if (overridePS) {
+    if (overridePS || hadOldOverride) {
         RebuildFastOverrideTableLocked();
     }
 }
 
 ID3D11PixelShader* ShaderTracker::GetOverridePSFast(ID3D11PixelShader* origPS) const {
-    long cnt = m_fastOverrideCount;
+    const int idx = m_fastOverrideActive.load(std::memory_order_acquire);
+    const long cnt = m_fastOverrideCounts[idx];
+    const FastOvEntry* tbl = m_fastOverrides[idx];
     for (long i = 0; i < cnt; ++i) {
-        if (m_fastOverrides[i].orig == (void*)origPS) {
-            return m_fastOverrides[i].repl;
+        if (tbl[i].orig == (void*)origPS) {
+            return tbl[i].repl;
         }
     }
     return nullptr;
@@ -288,7 +358,9 @@ int ShaderTracker::ReloadPixelOverrides(ID3D11Device* device) {
                 std::lock_guard<std::mutex> lock(m_mutex);
                 auto it = m_shaders.find(item.first);
                 if (it != m_shaders.end()) {
-                    if (it->second.overridePS) it->second.overridePS->Release();
+                    if (it->second.overridePS) {
+                        m_retiredOverrides.push_back(it->second.overridePS);
+                    }
                     it->second.overridePS = newPS;
                     it->second.hasOverride = true;
                     reloaded++;
@@ -307,19 +379,29 @@ int ShaderTracker::ReloadPixelOverrides(ID3D11Device* device) {
 }
 
 void ShaderTracker::BeginFrame(uint32_t frameNumber) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    if (m_capturingFrame) {
-        m_lastCapturedPasses = std::move(m_currentPasses);
-        m_currentPasses.clear();
-        m_capturingFrame = false;
-        Logger::Info("Captured %zu draw passes on frame %u.", m_lastCapturedPasses.size(), m_frameNumber);
+    std::vector<ID3D11PixelShader*> toRelease;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_retiredOverrides.empty()) {
+            toRelease.swap(m_retiredOverrides);
+        }
+        if (m_capturingFrame) {
+            m_lastCapturedPasses = std::move(m_currentPasses);
+            m_currentPasses.clear();
+            m_capturingFrame = false;
+            Logger::Info("Captured %zu draw passes on frame %u.", m_lastCapturedPasses.size(), m_frameNumber);
+        }
+        m_frameNumber = frameNumber;
+        if (m_captureRequested) {
+            m_captureRequested = false;
+            m_capturingFrame = true;
+            m_currentPasses.clear();
+            m_currentPasses.reserve(1024);
+        }
     }
-    m_frameNumber = frameNumber;
-    if (m_captureRequested) {
-        m_captureRequested = false;
-        m_capturingFrame = true;
-        m_currentPasses.clear();
-        m_currentPasses.reserve(1024);
+    // Safe on render thread between frames
+    for (ID3D11PixelShader* ps : toRelease) {
+        if (ps) ps->Release();
     }
 }
 
@@ -340,10 +422,12 @@ void ShaderTracker::RecordDraw(ID3D11VertexShader* vs, ID3D11PixelShader* ps,
     }
     if (ps) {
         void* lookupPS = (void*)ps;
-        long cnt = m_fastOverrideCount;
+        const int idx = m_fastOverrideActive.load(std::memory_order_acquire);
+        const long cnt = m_fastOverrideCounts[idx];
+        const FastOvEntry* tbl = m_fastOverrides[idx];
         for (long i = 0; i < cnt; ++i) {
-            if (m_fastOverrides[i].repl == ps) {
-                lookupPS = m_fastOverrides[i].orig;
+            if (tbl[i].repl == ps) {
+                lookupPS = tbl[i].orig;
                 break;
             }
         }
@@ -374,7 +458,17 @@ void ShaderTracker::RecordDraw(ID3D11VertexShader* vs, ID3D11PixelShader* ps,
 std::string ShaderTracker::GetShaderHash(void* shaderPtr) const {
     if (!shaderPtr) return {};
     std::lock_guard<std::mutex> lock(m_mutex);
-    auto it = m_shaders.find(shaderPtr);
+    void* lookup = shaderPtr;
+    const int idx = m_fastOverrideActive.load(std::memory_order_acquire);
+    const long cnt = m_fastOverrideCounts[idx];
+    const FastOvEntry* tbl = m_fastOverrides[idx];
+    for (long i = 0; i < cnt; ++i) {
+        if ((void*)tbl[i].repl == shaderPtr) {
+            lookup = tbl[i].orig;
+            break;
+        }
+    }
+    auto it = m_shaders.find(lookup);
     if (it != m_shaders.end()) return it->second.dxbcHash;
     return {};
 }
@@ -435,7 +529,7 @@ bool ShaderTracker::DumpCapturedFrameToDisk() {
 bool ShaderTracker::RegisterAutoTonemapPS(void* ps) {
     if (!ps) return false;
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (ps == m_mainTonemapOffPS || ps == m_mainTonemapOnPS || ps == m_mainTonemapZoomPS || ps == m_mainTonemapRainPS) return false;
+    if (ps == m_mainTonemapOffPS || ps == m_mainTonemapOnPS || ps == m_mainTonemapZoomPS || ps == m_mainTonemapRainPS || ps == m_mainTonemapSimplePS) return false;
     long cnt = m_autoTonemapCount;
     for (long i = 0; i < cnt; ++i) {
         if (m_autoTonemapPS[i] == ps) return false;
@@ -487,7 +581,8 @@ size_t ShaderTracker::GetTrackedShaderCount() const {
 }
 
 size_t ShaderTracker::GetOverrideCount() const {
-    return static_cast<size_t>(m_fastOverrideCount);
+    const int idx = m_fastOverrideActive.load(std::memory_order_acquire);
+    return static_cast<size_t>(m_fastOverrideCounts[idx]);
 }
 
 } // namespace ol

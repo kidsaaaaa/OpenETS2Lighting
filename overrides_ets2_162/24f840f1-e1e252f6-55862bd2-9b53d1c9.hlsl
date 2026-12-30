@@ -106,8 +106,9 @@ float4 ClassifyGroundMaterial(float3 rawAlb, float shininess, float worldNY, flo
     float relChroma = (cMax - cMin) / max(cMax, 1e-4);
 
     float normGreen = rawAlb.g / max(rawAlb.r + rawAlb.b, 1e-4);
+    float vegChroma = smoothstep(0.38, 0.68, relChroma);
     float wVeg = saturate(max(smoothstep(0.56, 0.78, normGreen) * (1.0 - smoothstep(0.14, 0.28, lum)),
-                              saturate((rawAlb.g - max(rawAlb.r, rawAlb.b)) * 5.0))) * groundCandidate;
+                              saturate((rawAlb.g - max(rawAlb.r, rawAlb.b)) * 5.0))) * groundCandidate * vegChroma;
 
     float wWhitePaint  = smoothstep(0.36, 0.52, lum) * smoothstep(0.24, 0.12, relChroma);
     float wYellowPaint = smoothstep(0.15, 0.26, lum) * smoothstep(0.08, 0.18, rawAlb.r - rawAlb.b) * (1.0 - smoothstep(0.02, 0.08, rawAlb.b));
@@ -278,15 +279,34 @@ float4 main(PSIn i) : SV_Target {
     float3 viewR  = reflect(viewDir, viewN);
     float3 worldR = normalize(ViewToWorld(viewR));
 
-    // V20.3: Protect vivid green highway signs (albedoLum > 0.14 & nighttime!) from daytime grass-olive correction
+    // V21.3 White-Leaf Root Fix:
+    //   - Native ETS2 def.compose only reflects g_envCube on RGBE surfaces (truckpaint/chrome/signs), NEVER on leaves!
+    //   - noRgbe uses (packed.y & 0x1Fu) because 7 road shaders write 32u (bit5) outside the 5-bit RGBE exponent!
+    //   - leafMeta reads hardware trans7 (packed.w & 0x7Fu) written exclusively by eut2.leaves* -> catches green, olive,
+    //     bright birch AND autumn yellow/orange leaves while leaving RGBE signs/truckpaint & greenish wet asphalt 100% intact!
     float  ambLum      = Luma(cb0[2].xyz);
     float  dayFactor   = smoothstep(0.055, 0.220, ambLum);
     float3 albedo      = pow(max(rawAlbedo, 1e-4), pAlbedoExp);
     float  albedoLum   = Luma(albedo);
+    float  noRgbe      = (packed.x == 0u && (packed.y & 0x1Fu) == 0u) ? 1.0 : 0.0;
     float  leafMask    = saturate((albedo.g - albedo.b) * 2.5) * smoothstep(0.0, 0.14, albedo.g - albedo.r * 0.72)
                        * (1.0 - smoothstep(0.14, 0.28, albedoLum)) * dayFactor;
     float3 naturalLeaf = lerp(albedoLum.xxx, albedo, 0.66) * float3(0.80, 0.87, 0.72);
-    albedo = lerp(albedo, naturalLeaf, leafMask * saturate(pFoliageNat));
+    albedo = lerp(albedo, naturalLeaf, leafMask * saturate(pFoliageNat) * noRgbe);
+
+    float  cMaxA      = max(albedo.r, max(albedo.g, albedo.b));
+    float  cMinA      = min(albedo.r, min(albedo.g, albedo.b));
+    float  relChromaA = (cMaxA - cMinA) / max(cMaxA, 1e-4);
+    float  normGreenA = albedo.g / max(albedo.r + albedo.b, 1e-4);
+    float  leafTint   = max(smoothstep(0.006, 0.038, albedo.g - albedo.b),
+                            0.85 * smoothstep(0.68, 0.88, normGreenA));
+    float  leafLumG   = 1.0 - smoothstep(0.85, 1.15, albedoLum);
+    float  leafGlossG = 1.0 - smoothstep(62.0, 78.0, shininess);
+    float  leafMeta   = ((packed.w & 0x7Fu) != 0u) ? 1.0 : 0.0;
+    float  roadLike   = saturate(smoothstep(0.50, 0.75, worldN.y)
+                        * (1.0 - smoothstep(0.14, 0.30, relChromaA))
+                        * (1.0 - smoothstep(0.34, 0.46, albedoLum)) * 1.40) * (1.0 - leafMeta);
+    float  foliageSpecMask = saturate(max(leafMeta, max(leafMask, leafTint * leafLumG * leafGlossG) * (1.0 - roadLike))) * noRgbe;
 
     float gtao = ComputeFastContactAO(px, viewPos, viewN, gbufScale, texDims, effContactAO);
     float combinedAO = saturate(bakedAO) * gtao;
@@ -321,16 +341,17 @@ float4 main(PSIn i) : SV_Target {
 
     float specSmoothWeight = saturate((1.0 - roughness) * 1.15);
     float roadGrazingSheen = saturate(worldN.y - 0.55) * 2.2 * fresnel5 * 0.22 * lerp(1.0, gAsphalt, groundCand);
-    float3 pbrSpecIBL = envSpec * (F_pbr * specSmoothWeight * pSpecIBL + roadGrazingSheen * (pSpecIBL / 0.68)) * specAO * skyVis;
+    float3 pbrSpecIBL = envSpec * (F_pbr * specSmoothWeight * pSpecIBL * (1.0 - foliageSpecMask)
+                      + roadGrazingSheen * (pSpecIBL / 0.68) * (1.0 - saturate(foliageSpecMask * 0.90))) * specAO * skyVis;
 
     float3 colorDry = albedo * (directDiffPBR * kD + liveSkyAmbient * coloredAO * kD)
-                    + specColor * directSpecPBR * lerp(0.42, 1.0, gtao)
+                    + specColor * directSpecPBR * lerp(0.42, 1.0, gtao) * lerp(1.0, 0.30, foliageSpecMask)
                     + pbrSpecIBL
                     + emissive * emissiveOcc;
 
     float3 finalColor = colorDry;
 
-    float nonFoliage = saturate(1.0 - max(leafMask * 1.4, gVeg));
+    float nonFoliage = saturate(1.0 - max(foliageSpecMask * 1.4, gVeg));
     float cabinMask  = 1.0 - smoothstep(2.40, 3.80, abs(viewZ));
     float extWetMask = (1.0 - cabinMask) * nonFoliage;
 
@@ -350,13 +371,13 @@ float4 main(PSIn i) : SV_Target {
     float2 earthXZ_rip    = relWorldXZ + SafeCamXZ(256.0);
     float  planeDist      = abs(dot(cb0[9], float4(viewPos, 1.0)));
     float  planarWeight   = max(1.0 - planeDist * 3.0, 0.0);
-    float  scsPuddle      = smoothstep(0.03, 0.36, wetness) * (1.0 - gVeg) * (1.0 - gPaint * 0.85);
+    float  scsPuddle      = smoothstep(0.025, 0.32, wetness) * (1.0 - gVeg) * (1.0 - gPaint * 0.85);
     float  macroNoise     = saturate(ValueNoise2D_Tiled(earthXZ_macro * 0.125, 128.0) * 0.65
                                    + ValueNoise2D_Tiled(earthXZ_macro * 0.375 + float2(13.7, 7.1), 384.0) * 0.35);
-    float  organicRut     = smoothstep(0.50, 0.80, macroNoise) * (1.0 - roadGrain * 0.50) * gAsphalt * smoothstep(0.10, 0.45, rainIntensity);
-    float  puddleMask     = saturate(max(scsPuddle, organicRut * 0.88));
+    float  organicRut     = smoothstep(0.47, 0.77, macroNoise) * (1.0 - roadGrain * 0.50) * gAsphalt * smoothstep(0.10, 0.45, rainIntensity);
+    float  puddleMask     = saturate(max(scsPuddle, organicRut * 0.95));
     float  dampFilm       = saturate(max(wetness * 1.35 * saturate(gAsphalt + nonGround),
-                                         roadUpMask * lerp(0.62, 0.34, saturate(gConcTile + gVeg))) * rainIntensity) * extWetMask;
+                                         roadUpMask * lerp(0.72, 0.44, saturate(gConcTile + gVeg))) * rainIntensity) * extWetMask;
     float  isPorousNonAsp = saturate(gConcTile + gVeg);
     float3 wetWorldR      = worldR;
     float2 earthRip       = float2(0.0, 0.0);
@@ -370,20 +391,20 @@ float4 main(PSIn i) : SV_Target {
         // 2. V20.3 Physical Wet Specular (replaces old 12.24x wetSpecGain explosion that blew up night streetlamps & fenders!)
         float3 wetSpecCol  = max(specColor, float3(0.055, 0.055, 0.055) * dampFilm * (1.0 - isPorousNonAsp * 0.55) * (1.0 - gPaint * 0.80));
         float  nightSpecD  = 1.0 - smoothstep(42.0, 125.0, roadDist) * (0.65 * nightFactor);
-        float  wetSpecGain = lerp(1.0, lerp(1.30, 2.20, puddleMask), dampFilm) * lerp(0.52, 1.0, dayFactor) * nightSpecD;
+        float  wetSpecGain = lerp(1.0, lerp(1.40, 2.35, puddleMask), dampFilm) * lerp(0.52, 1.0, dayFactor) * nightSpecD;
         float  waterF      = clamp(0.038 + 0.962 * pow(fresnel1, 3.8), 0.038, 0.90);
 
         // 3. V20.0 Dual-Layer Earth-Locked Raindrops + grainy rough-bitumen diffuse-specular scatter (ZERO vehicle-sliding drift!)
         earthRip          = SampleEarthRainRipples(earthXZ_rip, roadDist);
-        float2 ripN       = earthRip * (0.056 * rainIntensity * roadUpMask * max(puddleMask, 0.18));
+        float2 ripN       = earthRip * (0.075 * rainIntensity * roadUpMask * max(puddleMask, 0.18));
         float  microRough = lerp(lerp(0.66, 0.86, isPorousNonAsp), 0.22, puddleMask) + roadGrain * 0.24 * (1.0 - puddleMask * 0.55);
         wetWorldR         = normalize(worldR + float3(ripN.x, 0.0, ripN.y));
-        float  wetEnvMip  = lerp(1.30, 3.65, saturate(microRough));
+        float  wetEnvMip  = lerp(1.12, 3.40, saturate(microRough));
         float3 wetEnvCol  = min(g_envCube.SampleLevel(s2, wetWorldR, wetEnvMip).rgb, envMax);
         float  wetEnvL    = Luma(wetEnvCol);
         wetEnvCol         = lerp(wetEnvL.xxx, wetEnvCol, 0.46);
         float  pebbleGlint   = roadGrain * pow(fresnel1, 2.0) * (1.0 - smoothstep(35.0, 140.0, roadDist)) * gAsphalt * (1.0 - puddleMask * 0.65) * lerp(0.18, 1.0, dayFactor);
-        float  waterReflW    = waterF * lerp(0.08 * gAsphalt, 0.44, puddleMask) * dampFilm * underCarOcc;
+        float  waterReflW    = waterF * lerp(0.14 * gAsphalt, 0.54, puddleMask) * dampFilm * underCarOcc;
         float  wetGrazingDim = max(waterReflW * 0.55, min(fresnelDielectric, 0.62) * dampFilm * 0.85);
 
         float3 wetLit = wetAlbedo * (directDiffPBR + liveSkyAmbient * coloredAO) * (1.0 - wetGrazingDim)
@@ -399,16 +420,17 @@ float4 main(PSIn i) : SV_Target {
     float planarMask     = (1.0 - gVeg) * (1.0 - gPaint * 0.85) * saturate(1.0 - gConcTile * 0.55 * (1.0 - smoothstep(0.01, 0.18, wetness)));
     float vanillaReflStr = saturate(dot(specColor, float3(0.300049, 0.300049, 0.300049)) + 0.099976) * wetness;
     float nightSynScale  = lerp(0.32, 1.0, dayFactor);
-    float reflStrength   = max(vanillaReflStr * lerp(0.88, 1.18, dayFactor) * npcShadowGate,
-                               puddleMask * rainIntensity * (0.48 * nightSynScale) * extWetMask * planarMask * npcShadowGate);
+    float reflStrength   = max(vanillaReflStr * lerp(0.95, 1.28, dayFactor) * npcShadowGate,
+                               puddleMask * rainIntensity * (0.60 * nightSynScale) * extWetMask * planarMask * npcShadowGate);
+    reflStrength *= lerp(1.0, 0.05, foliageSpecMask);
     if (reflStrength > 0.002) {
         // V20.0 Earth-Locked Dual-Layer Planar Ripple (replaces old camera-sliding viewPos.xy ripple!)
         float2 ripple    = (rainIntensity > 0.005) ? earthRip : SampleEarthRainRipples(earthXZ_rip, roadDist);
         float2 reflUV    = min(ripple * cb0[8].zw + i.uv0.xy, cb0[1].zw);
         float2 planarUV  = float2(reflUV.x * cb0[8].x, saturate(cb0[8].y - reflUV.y * cb0[8].y));
 
-        // Physical rough wet bitumen lobe: damp tarmac stays hazy/grainy (0.40..0.62), puddles stay softly diffused (0.16..0.24)
-        float  surfRough      = clamp(lerp(0.42, 0.16, puddleMask) + roadGrain * 0.22 * (1.0 - puddleMask * 0.55), 0.15, 0.65);
+        // Physical rough wet bitumen lobe: damp tarmac stays hazy/grainy (0.38..0.62), puddles stay softly diffused (0.14..0.22)
+        float  surfRough      = clamp(lerp(0.38, 0.14, puddleMask) + roadGrain * 0.22 * (1.0 - puddleMask * 0.55), 0.13, 0.65);
         float  ignA           = frac(52.9829189 * frac(dot((float2)px, float2(0.06711056, 0.00583715))));
         float  ignB           = frac(52.9829189 * frac(dot((float2)px + float2(17.3, 31.7), float2(0.06711056, 0.00583715))));
         float  distKernelCalm = 1.0 - smoothstep(40.0, 130.0, roadDist) * (0.55 * nightFactor);
@@ -433,11 +455,11 @@ float4 main(PSIn i) : SV_Target {
         float  roughAtten    = lerp(0.76, 1.02, puddleMask) * poreBreak;
         float  nightReflCalm = lerp(lerp(0.54, 0.14, smoothstep(26.0, 98.0, roadDist)), 1.0, dayFactor);
         float  waterFres     = clamp(0.032 + 0.968 * pow(fresnel1, 3.8), 0.032, 0.92);
-        float2 reflF         = max(fresnelDielectric * cb0[10].yx * 1.08, float2(waterFres * 0.54, waterFres * 0.40))
+        float2 reflF         = max(fresnelDielectric * cb0[10].yx * 1.18, float2(waterFres * 0.62, waterFres * 0.46))
                              * (reflStrength * roughAtten * nightReflCalm);
         finalColor += planarCol * (reflF.x * planarWeight);
 
-        float cubeWeight = (1.0 - planarWeight) * reflF.y * 0.82;
+        float cubeWeight = (1.0 - planarWeight) * reflF.y * 0.92;
         float3 cubeCol   = min(g_envCube.SampleLevel(s2, wetWorldR, lerp(1.05, 2.75, surfRough)).rgb, envMax);
         finalColor += cubeCol * cubeWeight;
     }

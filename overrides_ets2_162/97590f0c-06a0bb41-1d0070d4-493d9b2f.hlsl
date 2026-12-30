@@ -1,19 +1,15 @@
-// OpenETS2Lighting V21.0 P2.5 Native G-Buffer (defattr) Override for ETS2 1.62
+// OpenETS2Lighting V21.2 P2.5 Native G-Buffer (defattr) Override for ETS2 1.62
 // Target: eut2.dif.spec.weight.tsnmapcalc.tg0 (97590f0c-06a0bb41-1d0070d4-493d9b2f | 1201c459...sm5x.fso)
 //   1. Exact Prism3D derivative cotangent-frame normal reconstruction (t14) + near-field relief clarity
 //   2. Per-material true-gloss rain wetness (wet shin <= 58)
-//   3. V21.0 Earth-Locked Dual-Layer Concentric Raindrop Splash Ripples directly into G-Buffer o0!
+//   3. V21.2 ZERO-LATENCY Current-Draw VS CB0 Earth-Locked Raindrop Splash Ripples directly into G-Buffer o0!
 
 cbuffer CB0 : register(b0) {
     float4 cb0[4];
 };
 
-cbuffer OLViewToWorld : register(b11) {
-    float4 ol_v2w[11];
-};
-
-cbuffer OLWorldCam : register(b12) {
-    float4 ol_camCB[2];
+cbuffer OLRoadVSCB : register(b11) {
+    float4 ol_vscb[6];
 };
 
 cbuffer OLStage2 : register(b13) {
@@ -24,7 +20,7 @@ cbuffer OLStage2 : register(b13) {
     float4 ol_p4;
     float4 ol_p5;
     float4 ol_p6; // x=hasWorldCamPos, y=liveRainLevel, z=p2TruckCoatQuality, w=p2RoadMicroNormal
-    float4 ol_p7; // x=p2FoliageVolume, y=elapsedSec, z=hasRoadWorldMatrix, w=p2WaterGlassQuality
+    float4 ol_p7; // x=p2FoliageVolume, y=elapsedSec, z=enableRoadVSCB, w=p2WaterGlassQuality
 };
 
 SamplerState s0 : register(s0);
@@ -54,12 +50,26 @@ float2 WrapMod2_R(float2 x, float period) {
     return x - floor(x * (1.0 / period)) * period;
 }
 
-float2 SafeCamXZ_R(float period) {
-    if (ol_p6.x < 0.5) return float2(0.0, 0.0);
-    float2 c = ol_camCB[0].xz;
-    uint2 expBits = asuint(c) & 0x7F800000u;
-    if (any(expBits == 0x7F800000u)) return float2(0.0, 0.0);
-    return WrapMod2_R(c, period);
+bool ExtractRoadMV(out float3 R0, out float3 R1, out float3 R2, out float3 t) {
+    R0 = float3(1.0, 0.0, 0.0); R1 = float3(0.0, 1.0, 0.0); R2 = float3(0.0, 0.0, 1.0); t = 0.0;
+    if (ol_p7.z < 0.5) return false;
+    [unroll]
+    for (int k = 0; k < 3; ++k) {
+        float4 r0 = ol_vscb[k + 0];
+        float4 r1 = ol_vscb[k + 1];
+        float4 r2 = ol_vscb[k + 2];
+        float4 r3 = ol_vscb[k + 3];
+        bool row3OK = (abs(r3.w - 1.0) < 0.02) && (dot(r3.xyz, r3.xyz) < 1e-3);
+        bool lenOK  = (abs(dot(r0.xyz, r0.xyz) - 1.0) < 0.05) &&
+                      (abs(dot(r1.xyz, r1.xyz) - 1.0) < 0.05) &&
+                      (abs(dot(r2.xyz, r2.xyz) - 1.0) < 0.05);
+        bool ortOK  = (abs(dot(r0.xyz, r1.xyz)) < 0.05) && (abs(dot(r0.xyz, r2.xyz)) < 0.05);
+        if (row3OK && lenOK && ortOK) {
+            R0 = r0.xyz; R1 = r1.xyz; R2 = r2.xyz; t = float3(r0.w, r1.w, r2.w);
+            return true;
+        }
+    }
+    return false;
 }
 
 float2 Hash22_R(float2 p) {
@@ -95,22 +105,34 @@ float2 EvalRippleLayer(float2 worldXZ, float cellScale, float period, float tSec
 
 float3 ApplyGBufferRainRipples(float3 baseN, float3 viewP, float2 uvFallback, float3 T, float3 B,
                                float wetness, float rain, float dist, float roadStr) {
-    float ripFade = 1.0 - smoothstep(8.0, 28.0, dist);
-    float ripAmt  = saturate(wetness * 1.45) * saturate(rain) * ripFade * saturate(roadStr);
+    float ripFade = 1.0 - smoothstep(9.5, 34.0, dist);
+    float ripAmt  = saturate(wetness * 1.60) * saturate(rain) * ripFade * saturate(roadStr);
     if (ripAmt <= 0.005) return baseN;
 
+    float3 R0, R1, R2, t;
+    bool   useVS = ExtractRoadMV(R0, R1, R2, t);
+    float2 worldXZ;
+    float3 axisX = T;
+    float3 axisZ = B;
+    if (useVS) {
+        float nLocalY = baseN.x * R0.y + baseN.y * R1.y + baseN.z * R2.y;
+        float gndMask = smoothstep(0.35, 0.65, nLocalY);
+        if (gndMask <= 0.01) return baseN;
+        ripAmt *= gndMask;
+        float3 dv = viewP - t;
+        float3 pLocal = dv.x * R0 + dv.y * R1 + dv.z * R2;
+        worldXZ = WrapMod2_R(pLocal.xz, 256.0);
+        axisX   = float3(R0.x, R1.x, R2.x);
+        axisZ   = float3(R0.z, R1.z, R2.z);
+    } else {
+        worldXZ = uvFallback * 4.0;
+    }
+
     float  tSec = ol_p7.y;
-    bool   useWorld = (ol_p7.z > 0.5);
-    float2 worldXZ  = useWorld
-        ? (float2(dot(ol_v2w[4].xyz, viewP), dot(ol_v2w[6].xyz, viewP)) + SafeCamXZ_R(256.0))
-        : (uvFallback * 4.0);
     float2 g0   = EvalRippleLayer(worldXZ, 1.50, 384.0, tSec, 1.7);
     float2 g1   = EvalRippleLayer(worldXZ + float2(5.3, 9.1), 2.25, 576.0, tSec * 1.18 + 0.37, 13.3);
-    float2 grad = clamp((g0 * 0.72 + g1 * 0.52) * (0.115 * ripAmt), -0.12, 0.12);
-    float3 ripOff = useWorld
-        ? (ol_v2w[4].xyz * grad.x + ol_v2w[6].xyz * grad.y)
-        : (T * grad.x + B * grad.y);
-    return normalize(baseN + ripOff);
+    float2 grad = clamp((g0 * 0.72 + g1 * 0.52) * (0.155 * ripAmt), -0.16, 0.16);
+    return normalize(baseN + axisX * grad.x + axisZ * grad.y);
 }
 
 PSOut main(PSIn i) {

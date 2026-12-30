@@ -4,6 +4,7 @@
 #include <vector>
 #include <unordered_map>
 #include <mutex>
+#include <atomic>
 #include <cstdint>
 
 namespace ol {
@@ -56,9 +57,10 @@ public:
     // Ultra-fast lock-free lookup for hkPSSetShader (~2ns, zero mutex!)
     ID3D11PixelShader* GetOverridePSFast(ID3D11PixelShader* origPS) const;
 
-    // Fast lock-free checks for ALL ETS2 1.62 main pipeline stages (Sunny + Rainy + ColorCorr ON/OFF + Auto-Discovered Tonemap!)
+    // Fast lock-free checks for ALL ETS2 1.62 main pipeline stages (Sunny + Planar Rain + Non-Planar Rain + Tonemap!)
     bool IsMainComposeRainyPS(void* ps) const { return ps && ps == m_mainComposeRainyPS; }
-    bool IsMainComposeSunnyPS(void* ps) const { return ps && (ps == m_mainComposeSunnyPS || ps == m_mainComposeAltPS); }
+    bool IsMainComposeSunnyPS(void* ps) const { return ps && ps == m_mainComposeSunnyPS; }
+    bool IsMainComposeNonPlanarRainPS(void* ps) const { return ps && ps == m_mainComposeNonPlanarRainPS; }
     bool IsMainFogPS(void* ps) const { return ps && ps == m_mainFogPS; }
     bool IsMainTonemapPS(void* ps) const { return ps && (ps == m_mainTonemapOffPS || ps == m_mainTonemapOnPS || ps == m_mainTonemapZoomPS || ps == m_mainTonemapRainPS || ps == m_mainTonemapSimplePS); }
     bool IsAutoTonemapPS(void* ps) const {
@@ -71,11 +73,20 @@ public:
     }
     bool IsFoliageWorldPS(void* ps) const { return ps && (ps == m_foliageWorldPS1 || ps == m_foliageWorldPS2); }
     bool IsPreAAPreparePS(void* ps) const { return ps && ps == m_preAAPreparePS; }
+    bool IsFinalScaleBlitPS(void* ps) const { return ps && ps == m_finalScaleBlitPS; }
     bool IsP2GbufferMaterialPS(void* ps) const {
         if (!ps) return false;
         long cnt = m_p2GbufferCount;
         for (long i = 0; i < cnt; ++i) {
             if (m_p2GbufferPS[i] == ps) return true;
+        }
+        return false;
+    }
+    bool IsRoadRipplePS(void* ps) const {
+        if (!ps) return false;
+        long cnt = m_roadRippleCount;
+        for (long i = 0; i < cnt; ++i) {
+            if (m_roadRipplePS[i] == ps) return true;
         }
         return false;
     }
@@ -113,9 +124,11 @@ private:
     std::wstring m_dllDir;
     std::wstring m_overrideDir;
     std::wstring m_dumpDir;
+    std::wstring m_cacheDir;
 
     mutable std::mutex m_mutex;
     std::unordered_map<void*, TrackedShader> m_shaders;
+    std::vector<ID3D11PixelShader*> m_retiredOverrides; // Deferred release on render thread (BeginFrame/Shutdown)
     std::vector<PassRecord> m_currentPasses;
     std::vector<PassRecord> m_lastCapturedPasses;
 
@@ -124,20 +137,24 @@ private:
     bool m_capturingFrame = false;
     size_t m_overrideCount = 0;
 
-    // Lock-free small cache of active pixel shader overrides (Stage-2 + V21.0 P2.5 Full Material Engine!)
+    // Double-buffered lock-free cache of active pixel shader overrides (zero torn reads under multi-threaded shader creation!)
     static constexpr size_t kMaxFastOverrides = 96;
     struct FastOvEntry {
         void* orig;
         ID3D11PixelShader* repl;
     };
-    FastOvEntry m_fastOverrides[kMaxFastOverrides] = {};
-    volatile long m_fastOverrideCount = 0;
+    FastOvEntry m_fastOverrides[2][kMaxFastOverrides] = {};
+    long m_fastOverrideCounts[2] = { 0, 0 };
+    std::atomic<int> m_fastOverrideActive{ 0 };
     static constexpr size_t kMaxP2GbufferPS = 48;
     void* m_p2GbufferPS[kMaxP2GbufferPS] = {};
     volatile long m_p2GbufferCount = 0;
+    static constexpr size_t kMaxRoadRipplePS = 12;
+    void* m_roadRipplePS[kMaxRoadRipplePS] = {};
+    volatile long m_roadRippleCount = 0;
     void* m_mainComposeRainyPS = nullptr;
     void* m_mainComposeSunnyPS = nullptr;
-    void* m_mainComposeAltPS = nullptr;
+    void* m_mainComposeNonPlanarRainPS = nullptr;
     void* m_mainFogPS = nullptr;
     void* m_mainTonemapOffPS = nullptr;
     void* m_mainTonemapOnPS = nullptr;
@@ -147,6 +164,7 @@ private:
     void* m_foliageWorldPS1 = nullptr;
     void* m_foliageWorldPS2 = nullptr;
     void* m_preAAPreparePS  = nullptr;
+    void* m_finalScaleBlitPS = nullptr;
     static constexpr size_t kMaxAutoTonemap = 8;
     void* m_autoTonemapPS[kMaxAutoTonemap] = {};
     volatile long m_autoTonemapCount = 0;

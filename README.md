@@ -1,67 +1,61 @@
 # OpenETS2Lighting
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: Noncommercial / MIT](https://img.shields.io/badge/License-Noncommercial%20%7C%20MIT-yellow.svg)](#许可)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20DirectX%2011-blue.svg)](#兼容性)
 [![Game](https://img.shields.io/badge/ETS2%20%2F%20ATS-1.62-green.svg)](#兼容性)
 
-**《欧洲卡车模拟 2 / 美国卡车模拟》(ETS2 / ATS 1.62) 的纯 DirectX 11 实时光影增强插件。**
+**《欧洲卡车模拟 2 / 美国卡车模拟》(ETS2 / ATS 1.62) 的纯 DirectX 11 次世代实时光影 + 内置 DLSS 4 / 自研 6-DOF TAA 超分单 DLL 融合引擎。**
 
-一个 `dxgi.dll` 代理 + `dinput8.dll` 伴生加载器即可接管游戏渲染管线：在 G-Buffer 写入阶段原生增强 43 个引擎着色器，
-在游戏抗锯齿之前注入 ReSTIR 路径追踪后段。无需 Visual Studio，无外部运行时依赖。
+一个 `dxgi.dll` 代理即可完整接管游戏渲染管线：在 G-Buffer 写入阶段原生增强 **45 个**引擎着色器，在色调映射前注入纯 DX11 ReSTIR 路径追踪 + SVGF 时空降噪 + UE5 物理大气，并在最终缩放 Blit 阶段直接融合 **NVIDIA DLAA / DLSS 4** 与 **自研 6-DOF TAA / TAAU 超分**。无需 Visual Studio，无外部运行时依赖。
 
-`V21.0` · 43 个内嵌着色器覆盖 · `73/73` HLSL 全通过 · RTX 4070 `2560×1600` 实测 **5.72 ms/帧**
+`V22.4` · 45 个内嵌着色器覆盖 · `83/83` HLSL `-WX -O3` 零警告全通过 · **10.1 ms** 热启动 DXBC 缓存 · RTX 4070 `2560×1600`（67% 真 2D 超分）实测 **2.17 ms/帧（自研 TAAU）/ 2.62 ms/帧（DLSS-E）**
 
 ---
 
-## 功能
+## 核心特性（V22.4）
 
-**时序全局光照**
-- ReSTIR 多反弹间接光 + NVIDIA SVGF 时空降噪，墙面与车灯会向周围真实溢色
-- Intel XeGTAO 3D 弯曲法线 + 32 位有限厚度位掩码 AO，车底、轮拱、驾驶室缝隙立体压实
+**单 DLL 融合：NVIDIA DLAA / DLSS 4 + 自研 6-DOF TAA / TAAU**
+- 内置 **NVIDIA DLAA / DLSS 4**（RTX 显卡，支持 Preset E / K / J / M，零静态 `.lib` 依赖动态加载 `_nvngx.dll`）与 **自研 6-DOF TAA / TAAU**（全品牌显卡通用，67% 超分仅 **0.68 ms**、100% 原生仅 **0.73 ms**）
+- **32 对按 VB 去重共识簇 + Huber 截断 Medoid 6-DOF 运动矢量求解器**：高速迎面经过的高面数 AI 卡车无法劫持地面运动矢量，彻底消除地面「流沙拖影」
+- **Pre-Discard 硬件深度快照 + NaN 坏洞修补**：拦截 `DiscardResource/DiscardView/DiscardView1` 与 `ClearDepthStencilView`，根治驾驶室暗区移动时闪烁的 8×8 白星噪点
+- **官方负纹理 Mip LOD 偏移**：超分时自动对主 3D 场景采样器施加 `log2(render/out)` 负偏移（67% 下自动 `-0.625`），路面与路牌贴图保持原生级锐利
+- **防振铃 AMD FidelityFX RCAS 锐化 + 半带宽缓冲**（`R10G10B10A2_UNORM` TAA 历史 + `R16_FLOAT` 线性深度），按 `End` 键实时切换 4 种抗锯齿/超分模式
+
+**极速启动与底层架构优化**
+- **原子内容哈希 DXBC 磁盘缓存（`open_lighting\cache\`）**：冷启动 ~17 s → 热启动 **`10.1 ms`**（提速 ~1,680 倍），兼容 Prism3D 多线程着色器创建
+- **D3D11.1 256 字节局部 CB0 切片**：从 ETS2 2 MB 环形常量缓冲仅拷贝 256 B（拷贝量降 8,192 倍、省 8 MB 显存），自动检测硬件支持并兼容旧驱动回落
+- **移除全部废弃 Stage-1 冗余模块**（旧版后置 IBL / GTAO / TAA / FXAA），保留 **0 MB 按需懒加载 Stage-1 HDR / Bloom / CAS**（关闭时 0 显存、0 着色器编译，开启即用、关闭即释放）
+- **双缓冲无锁覆盖表 + DllMain 零 Loader Lock**：杜绝退出卡死与多线程切换竞态
+
+**时序全局光照与阴影**
+- ReSTIR 多反弹间接光 + NVIDIA SVGF 抖动补偿 6-DOF 时空降噪，三档性能模式（极致 / 均衡提帧 / 电竞流畅，200% 缩放自动保持正方形像素）
+- Intel XeGTAO 3D 弯曲法线（64×64 Hilbert 空间蓝噪声零频闪）+ Therrien 2023 32 位有限厚度位掩码 GI，车底、轮拱、驾驶室缝隙立体压实
 - 双尺度太阳接触阴影，含 **360m 远距离屏幕空间阴影**（补齐原版 60m 外消失的远树/桥梁阴影）
-- 地形流动云影，锁定大地坐标，转视角不漂移
+- 地形流动云影，基于真实 `ViewToWorld * sunDir` 锁定大地坐标，转向与行驶零漂移
 
-**湿路与水体**
-- 雨天分层湿路：积水洼强反射 / 湿润粗糙路冠 0 射线吸水变暗 / 标线保护
-- 7-Tap 各向异性粗面滤波平面倒影 + 28 步接触硬化湿路 SSR
+**湿路、水体与 45 个原生材质增强**
+- 完整支持平面雨（`24f840f1`）与非平面雨（`747b5579`）合成路径，雨天分层湿路（积水洼强反射 / 湿润路冠吸光 / 标线保护）+ 7-Tap 各向异性平面倒影 + 28 步接触硬化湿路 SSR
 - **真大地锁定雨滴涟漪直接写入 G-Buffer 法线**，车灯与路灯直射高光能照出水波纹起伏
-- 河湖水面物理 Schlick 菲涅尔（`IOR 1.333`）+ 深水吸收
+- 玩家车漆曲率高光 AA、NPC 车辆清漆菲涅尔、道路/新 DLC 视差路微法线与逐层润湿、树叶 3D 体积厚度与高光 AA、河湖水面物理 Schlick 菲涅尔（`IOR 1.333`）、双 MRT 玻璃、雨路贴花融合
 
-**材质原生增强（G-Buffer 写入阶段）**
-- 玩家卡车车漆：曲率高光 AA、清漆层次、保留金属漆片与喷绘
-- NPC 车辆：曲面清漆菲涅尔，消除"塑料玩具感"
-- 道路/地形：Sobel 碎石微法线 + 缝隙 AO + **混合前逐层润湿**（沥青湿、草地干）
-- 真实树叶：球形树冠法线、核暗、背光透射、Toksvig 高光 AA
-- 建筑混凝土/灯罩、路面贴花（雨天与湿沥青亮度融合）、玻璃（双 MRT 透射率保留）
-
-**光影与画质**
-- 物理大气：UE5 Hillaire 4-LUT 瑞利/米氏/臭氧 + 3D 空气透视体积表，替换原版贴片雾
+**大气、色调映射与驾驶室**
+- UE5 Hillaire (EGSR 2020) 4-LUT 物理大气 + 32³ 3D 空气透视体积表（夜间自动早退零消耗）
 - 官方 Tony McMapface 48³ 3D LUT 感知色调映射，5 个 `def.tonemap` 变体全覆盖（含湿风挡雨滴折射）
-- 驾驶室三窗柔光 + 真皮纹理塑形，中键放大/任意俯仰不丢光泽
-- 丁达尔体积光柱、光学耀斑、10 个管线透视调试视图
-- 隧道防死黑与暖光反弹、清晨逆光 / 正午强光校准、后视镜与主视角亮度一致
-- 夜间反光路牌保留真实车灯逆向反光，不再变黑
-
-**零频闪**
-- 后段注入点提前到游戏 SMAA + TAA **之前**，细树叶 / 路灯杆 / 铁丝网不再闪烁
-- 关闭游戏抗锯齿时自动回落，两条路径都保留原始 Alpha
+- 驾驶室三窗柔光 + 真皮纹理塑形、丁达尔体积光柱、光学耀斑、夜间反光路牌保护、10 个管线透视调试视图
 
 ---
 
-## 使用的技术
+## RTX 4070 实测性能（2560×1600 · PerfTier 1）
 
-| 类别 | 用到的技术 |
-| :--- | :--- |
-| 注入方式 | DXGI 代理 + MinHook 钩住 `CreatePixelShader` / `PSSetShader` / `Draw*`，按 DXBC 哈希原地替换引擎着色器 |
-| 降噪 | NVIDIA SVGF（时域矩 + 3 级 A-Trous 小波）、ReSTIR 空间复用 |
-| 全局光照 | ReSTIR SSPT 路径追踪、Intel XeGTAO 弯曲法线、Therrien 2023 32 位 Visibility Bitmask GI |
-| 大气 | UE5 Hillaire (EGSR 2020) 4-LUT 物理大气 + 32³ 3D 空气透视 |
-| 反射 | Hi-Z GGX 光线追踪、各向异性双边滤波、材质感知 0 射线早退 |
-| 色调映射 | Tony McMapface 48³ 3D LUT（`R9G9B9E5`）、AgX 曲线、AMD CAS 锐化 |
-| 抗锯齿 | 复用游戏原生 SMAA + 3D 运动矢量 TAA（Pre-AA 对齐注入） |
-| 材质 | Prism3D G-Buffer 位打包协议、`ddx/ddy` 余切空间重建、Toksvig / 几何高光 AA、Oren-Nayar 漫反射 |
-| 世界锁定 | 从游戏常量缓冲 `CopyResource` 捕获相机世界坐标，`1024m/256m` 整周期无缝折叠 |
-| 工程 | C++17 + HLSL、LLVM-MinGW 交叉编译、ImGui 中文面板、全部着色器硬编码内嵌防旧文件劫持 |
+| 渲染模式 | 内部渲染分辨率 | Stage-3 光影 | 抗锯齿 / 超分 + MV + RCAS | 合计耗时 |
+| :--- | :---: | :---: | :---: | :---: |
+| **67% 真 2D 自研 TAAU（像素 -55%）** | `1706×1066` → `2560×1600` | `1.50 ms` | `0.68 ms` | **`2.17 ms`** |
+| **67% 真 2D DLSS Preset E（像素 -55%）** | `1706×1066` → `2560×1600` | `1.60 ms` | `1.02 ms` | **`2.62 ms`** |
+| **75% 1D DLSS Preset E（像素 -25%）** | `1920×1600` → `2560×1600` | `2.59 ms` | `1.14 ms` | **`3.73 ms`** |
+| **100% 原生自研 6-DOF TAA** | `2560×1600` → `2560×1600` | `3.20 ms` | `0.73 ms` | **`3.93 ms`** |
+| **100% 原生 NVIDIA DLAA Preset E** | `2560×1600` → `2560×1600` | `3.14 ms` | `1.31 ms` | **`4.45 ms`** |
+
+> 端到端回归测试同时验证：8/8 sRGB 一致性（`0.502==0.502`）、AI 卡车防流沙劫持（`stripeContrast=157.7/147.8`）、暗驾驶室白星免疫（`whiteStars=0`）、热启动 DXBC 缓存 **`10.1 ms`**。
 
 ---
 
@@ -69,43 +63,30 @@
 
 ### 1. 安装
 
-从 [Releases](../../releases) 下载最新 `OpenETS2Lighting_Vxx.zip`，把里面两个 DLL 复制到：
+将构建产物 `build\dxgi.dll` 与 `open_lighting.ini` 复制到游戏目录：
 
 ```text
 <Steam>\steamapps\common\Euro Truck Simulator 2\bin\win_x64\
 ```
 
-> 覆盖前建议先备份该目录原有的 `dxgi.dll` / `dinput8.dll`。
-> 若目录下存在 `open_lighting\overrides\` 里的旧 `.hlsl` 实验文件，建议清掉，避免覆盖内嵌版本。
+- **如需启用 NVIDIA DLAA / DLSS 4（RTX 显卡）**：请自行获取官方 `nvngx_dlss.dll`（来自 NVIDIA DLSS SDK 或任意已自带该文件的正版游戏）并放到同一目录 `bin\win_x64\` 下；如曾安装独立版 JRDevo `dinput8.dll`，请删除它以免双 NGX 冲突。
+- **AMD / Intel 或非 RTX 显卡**：无需 `nvngx_dlss.dll`，直接使用内置「模式 3：自研 6-DOF TAA / TAAU」即可。
+- **游戏内设置建议**：关闭游戏自带【抗锯齿（SMAA / TAA）】以解锁完整清晰度与帧率；若想大幅提帧，可在游戏 `config.cfg` 设置 `uset r_scale_x "0.67"` 与 `uset r_scale_y "0.67"`（真 2D 缩放像素直降 55%）。
 
-### 2. 进游戏
-
-启动后进入任意驾驶场景，日志 `open_lighting.log` 应出现：
-
-```text
-Loaded embedded HLSL shader override for ...   (共 43 条)
-Stage3GI V20.1: Pre-AA Stage-3 injection ACTIVE at a7d091c8
-Captured Live Earth World Camera CB0 (...)
-```
-
-面板顶栏绿色状态字包含 `注入=Pre-AA(TAA同步)`、`P2材质=43`、`Tony=48^3`、`大地锁=已锁` 即为正常。
-
-### 3. 快捷键
+### 2. 快捷键（仅游戏窗口聚焦时生效）
 
 | 键 | 作用 |
 | :--- | :--- |
-| `Home` / `Insert` | 打开 / 关闭中文配置面板 |
-| `F10` | 总开关，原版 ↔ 插件秒级对比 |
-| `F9` | 着色器热重载（改完 `.hlsl` 不用重启） |
+| `F11` / `Home` / `Insert` | 打开 / 关闭中文配置面板 |
+| `End` | 循环切换内置抗锯齿 / 超分模式（关 → DLAA → DLSS 4 → 自研 6-DOF TAA/TAAU） |
+| `F10` | 光影总开关，原版 ↔ 插件秒级对比 |
+| `F9` | 着色器热重载（修改 `.hlsl` 后无需重启游戏） |
 
-面板内含全部画质滑块与 10 个调试视图（间接光 / 反射 / AO / 阴影 / 光柱 / SVGF 收敛 / 云影 / 弯曲法线 / 大气 / 最终画面）。
+### 3. 调整
 
-### 4. 调整
-
-全部默认参数写在 `src/config.h`；在面板点「保存配置」会在游戏目录生成 `open_lighting.ini`（**禁止 UTF-8 BOM**）。
-嫌暗先调 `s2AmbientFill`，嫌灰调 `s2SunKeyBoost`，天空过曝降 `s2HighlightShoulder`，雨夜倒影太多降 `s3SSRIntensity`。
-
-> `[HDR_Tonemap]` 分组是旧版后处理，Stage-2/3 生效时保持 `enableHDRTonemap=0`。
+全部默认参数位于 `src/config.h`；在面板点击「保存配置」会生成 `open_lighting.ini`（**禁止 UTF-8 BOM**）。
+- 嫌暗先调 `s2AmbientFill`，嫌灰调 `s2SunKeyBoost`，天空过曝降 `s2HighlightShoulder`，雨夜倒影过强降 `s3SSRIntensity`。
+- 「HDR 后期调色」标签页为按需后置 HDR / Bloom / CAS，默认关闭（0 MB 显存），需要额外胶片调色或泛光时按需开启。
 
 ---
 
@@ -121,34 +102,27 @@ cd OpenETS2Lighting
 .\build.ps1
 ```
 
+- **开箱即编译（无需 NVIDIA SDK）**：直接运行 `.\build.ps1` 即可编译完整的 Stage-2/3 光影 + P2.5 材质 + **自研 6-DOF TAA / TAAU**。
+- **开启内置 NVIDIA DLAA / DLSS 4 编译支持**（遵循 NVIDIA RTX SDK 许可，本仓库不携带官方头文件）：将官方 [NVIDIA/DLSS](https://github.com/NVIDIA/DLSS) 仓库中的 `include\` 目录复制到 `third_party\ngx_sdk\include\`，再运行 `.\build.ps1`，构建脚本会自动检测并开启 `-DWITH_DLAA=1`。
+
 产物在 `build\`：`dxgi.dll`、`dinput8.dll`、`test_harness.exe`。
 
-> 想改代码先读 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)：一帧渲染拓扑、G-Buffer 位打包、常量缓冲合约与 10 条红线。
+> 架构、G-Buffer 位打包、常量缓冲合约与开发红线见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
 >
-> DXR 的 DXIL 已随仓库提交（`src/embedded_dxr_*.h`），没装 Microsoft DXC 也能完整构建；
-> 只有改动 `shaders/dxr_raytrace.hlsl` 时才需要把官方 DXC 放到 `tools\dxc\`。
-
-自动化验证（需本机 GPU）：
-
-```powershell
-clang++ -std=c++17 -O2 -Isrc test\test_v14_sspt_svgf.cpp `
-        src\stage3_gi.cpp src\config.cpp src\logger.cpp `
-        -ld3d11 -ldxgi -ld3dcompiler -o build\test_v14_sspt_svgf.exe
-.\build\test_v14_sspt_svgf.exe
-```
+> DXR 的 DXIL 已随仓库提交（`src/embedded_dxr_*.h`），没装 Microsoft DXC 也能完整构建；只有改动 `shaders/dxr_raytrace.hlsl` 时才需要把官方 DXC 放到 `tools\dxc\`。
 
 ---
 
 ## 目录
 
 ```text
-src/                  C++17 引擎（DXGI 代理 / 钩子 / Stage-3 调度 / ImGui 面板），默认参数见 src/config.h
-shaders/              Stage-3 核心 HLSL
-overrides_ets2_162/   43 个引擎着色器替换源码
-test/                 实机自动化验证
-third_party/          Dear ImGui · MinHook · Tony McMapface LUT
-docs/DEVELOPMENT.md   架构 · 寄存器合约 · 开发红线
-bugs/                 已知问题、根因分析与修复记录
+src/                     C++17 引擎（DXGI 代理 / D3D11 钩子 / Stage-3 / DLSS+TAA 引擎 / DXBC 缓存 / ImGui 面板）
+shaders/                 Stage-3、UE5 大气、XeGTAO+VBGI、DLSS/TAA/RCAS、按需 HDR 核心 HLSL
+overrides_ets2_162/      45 个 ETS2/ATS 1.62 引擎原生着色器替换源码
+third_party/             Dear ImGui · MinHook · Tony McMapface LUT · JRDevo DLAA · 洁净室 NGX 动态加载器
+scripts/                 着色器内嵌打包与发布脚本
+docs/DEVELOPMENT.md      架构 · 寄存器合约 · 开发红线
+bugs/                    已知问题、根因分析与修复记录
 ```
 
 ---
@@ -156,8 +130,8 @@ bugs/                 已知问题、根因分析与修复记录
 ## 兼容性
 
 - 仅支持 **ETS2 / ATS 1.62**：以 DXBC 哈希为键，游戏小版本更新可能使个别材质回到原版（不会崩溃）
-- 与 ReShade 可链式共存；与 MSI Afterburner 等第三方 DXGI 注入可能冲突
-- 标定硬件 RTX 4070 Laptop：`2560×1600` + 200% 缩放，40 帧平均 **5.72 ms/帧**
+- 支持 ReShade 链式共存（放到 `bin\win_x64\reshade\dxgi.dll`）；与部分第三方 DXGI 注入工具可能冲突
+- 自研 6-DOF TAA / TAAU 支持 NVIDIA / AMD / Intel 全系 DX11 显卡；DLAA / DLSS 4 需 RTX 显卡并自备 `nvngx_dlss.dll`
 
 ---
 
@@ -170,24 +144,23 @@ bugs/                 已知问题、根因分析与修复记录
 | [Dear ImGui](https://github.com/ocornut/imgui) | MIT | 游戏内中文配置面板 |
 | [MinHook](https://github.com/TsudaKageyu/minhook) | BSD 2-Clause | D3D11 / DXGI 函数钩子 |
 | [Tony McMapface](https://github.com/h3r2tic/tony-mc-mapface) | MIT | 48³ 3D LUT 感知色调映射（`tony_mc_mapface.dds`） |
-| [stb_image](https://github.com/nothings/stb) | Public Domain / MIT | 天空 HDR 读取 |
+| [JRDevo ETS2-ATS-DLAA-DLSS-Injection-Mod](https://github.com/JRDevo/ETS2-ATS-DLAA-DLSS-Injection-Mod) | **PolyForm Noncommercial 1.0.0** | `third_party/jrdevo_dlaa/` 与 6-DOF 裁剪空间 MVP Medoid 运动矢量思路（Copyright (c) 2026 JRDevo，见 [LICENSE_JRDEVO_POLYFORM.md](LICENSE_JRDEVO_POLYFORM.md)） |
+| [NVIDIA DLSS / NGX SDK](https://github.com/NVIDIA/DLSS) | NVIDIA RTX SDKs License | 可选编译依赖（本仓库不包含任何 NVIDIA 头文件或二进制文件） |
+| [stb_image](https://github.com/nothings/stb) | Public Domain / MIT | 图像读取 |
 
-各自的许可原文保存在 `third_party/<组件>/` 目录内。
+> This software contains source code provided by NVIDIA Corporation.
 
 ### 算法与论文
-
-本项目的实时渲染管线大量借鉴以下公开研究与工业实践，在此致谢：
 
 | 技术 | 来源 |
 | :--- | :--- |
 | 物理大气 4-LUT + 3D 空气透视 | Sébastien Hillaire, *A Scalable and Production Ready Sky and Atmosphere Rendering Technique*, EGSR 2020（UE5 实现） |
 | 弯曲法线环境光遮蔽 | Intel XeGTAO |
-| 32 位有限厚度 Visibility Bitmask GI | Julien Therrien, 2023 |
+| 32 位有限厚度 Visibility Bitmask GI | Olivier Therrien, Yannick Levesque & Guillaume Gilet, 2023 |
 | 时空方差引导降噪（SVGF） | NVIDIA GameWorks / Schied et al. |
 | ReSTIR 重采样与空间复用 | Bitterli et al., *Spatiotemporal Reservoir Resampling*, SIGGRAPH 2020 |
-| 几何/曲率高光抗锯齿 | Valve、Frostbite 的 Specular AA 实践；Toksvig 法线方差展宽 |
-| 对比度自适应锐化 | AMD FidelityFX CAS |
-| 各向异性高光与 Oren-Nayar 漫反射 | 经典微表面与粗糙漫反射模型 |
+| 对比度自适应锐化（CAS / RCAS） | AMD FidelityFX Super Resolution 1.0 (MIT) |
+| 几何/曲率高光抗锯齿与微表面模型 | Valve / Frostbite Specular AA · Toksvig · GGX · Oren-Nayar |
 
 ### 游戏与引擎
 
@@ -198,7 +171,7 @@ bugs/                 已知问题、根因分析与修复记录
 
 ## 许可
 
-代码以 **MIT License** 发布，见 [LICENSE](LICENSE)。
+本项目自有代码以 **MIT License**（见 [LICENSE](LICENSE)）提供；集成了受 **PolyForm Noncommercial License 1.0.0** 约束的 JRDevo DLAA/DLSS 组件（`Required Notice: Copyright (c) 2026 JRDevo`，详见 [LICENSE_JRDEVO_POLYFORM.md](LICENSE_JRDEVO_POLYFORM.md) 与 [THIRD_PARTY_JRDEVO.md](THIRD_PARTY_JRDEVO.md)），**整体分发仅限非商业用途**。
 
 未经书面许可，禁止商业用途（禁止销售或付费套餐）。
 

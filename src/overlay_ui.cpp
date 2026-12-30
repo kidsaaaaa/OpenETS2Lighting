@@ -31,8 +31,11 @@ void* pShowCursorTarget = nullptr;
 void* pGetRawInputDataTarget = nullptr;
 void* pPeekMessageWTarget = nullptr;
 
-bool IsToggleMenuKey(WPARAM wParam) {
-    return (wParam == VK_HOME || wParam == VK_INSERT);
+bool IsToggleMenuKey(WPARAM wParam, bool jrdevoCoop) {
+    // V21.4 JRDevo DLAA/DLSS Coexistence: when JRDevo dinput8.dll is present, yield VK_INSERT to JRDevo's
+    // double-Insert bug-report hotkey and use F11 / Home cleanly for OpenETS2Lighting!
+    if (wParam == VK_HOME || wParam == VK_F11) return true;
+    return (!jrdevoCoop && wParam == VK_INSERT);
 }
 
 bool IsMouseOrKeyBlockMsg(UINT msg, WPARAM wParam) {
@@ -54,10 +57,10 @@ bool IsMouseOrKeyBlockMsg(UINT msg, WPARAM wParam) {
     }
 }
 
-bool ShouldQueueForImGui(UINT msg, WPARAM wParam) {
+bool ShouldQueueForImGui(UINT msg, WPARAM wParam, bool jrdevoCoop) {
     // Mouse position & left/right/middle buttons are driven cleanly on the render thread via
     // GetCursorPos + GetAsyncKeyState (single source of truth -> ZERO SetCapture / double-click / reopen lockups!).
-    // Queue ONLY wheel scroll and keyboard/text events (and NEVER queue VK_HOME/VK_INSERT!).
+    // Queue ONLY wheel scroll and keyboard/text events (and NEVER queue menu toggle keys!).
     switch (msg) {
     case WM_MOUSEWHEEL:
     case WM_MOUSEHWHEEL:
@@ -65,7 +68,7 @@ bool ShouldQueueForImGui(UINT msg, WPARAM wParam) {
         return true;
     case WM_KEYDOWN:
     case WM_KEYUP:
-        return !IsToggleMenuKey(wParam);
+        return !IsToggleMenuKey(wParam, jrdevoCoop);
     default:
         return false;
     }
@@ -326,11 +329,12 @@ BOOL WINAPI OverlayUI::hkPeekMessageW(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin
 
     if (!res || !lpMsg || !(wRemoveMsg & PM_REMOVE)) return res;
 
-    // Cleanly toggle menu on Home/Insert KEYDOWN (ignoring key auto-repeat) and swallow BOTH KEYDOWN & KEYUP!
+    // Cleanly toggle menu on Home/F11 (and Insert when JRDevo is not loaded) KEYDOWN, swallowing KEYDOWN & KEYUP!
     // Never touch ImGui::GetIO() from this window thread!
+    const bool jrCoop = self->m_jrdevoCoop.load();
     if ((lpMsg->message == WM_KEYDOWN || lpMsg->message == WM_SYSKEYDOWN ||
          lpMsg->message == WM_KEYUP   || lpMsg->message == WM_SYSKEYUP) &&
-        IsToggleMenuKey(lpMsg->wParam)) {
+        IsToggleMenuKey(lpMsg->wParam, jrCoop)) {
         if ((lpMsg->message == WM_KEYDOWN || lpMsg->message == WM_SYSKEYDOWN) &&
             ((lpMsg->lParam & (1L << 30)) == 0)) {
             bool next = !self->m_visible.load();
@@ -349,7 +353,7 @@ BOOL WINAPI OverlayUI::hkPeekMessageW(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin
             return res;
         }
         if (IsMouseOrKeyBlockMsg(lpMsg->message, lpMsg->wParam)) {
-            if (ShouldQueueForImGui(lpMsg->message, lpMsg->wParam)) {
+            if (ShouldQueueForImGui(lpMsg->message, lpMsg->wParam, jrCoop)) {
                 self->EnqueueInputMsg(lpMsg->message, lpMsg->wParam, lpMsg->lParam);
             }
             lpMsg->message = WM_NULL;
@@ -380,7 +384,8 @@ LRESULT CALLBACK OverlayUI::HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                                        : DefWindowProcW(hwnd, msg, wParam, lParam);
         }
         // Fallback hotkey path if app uses GetMessageW instead of PeekMessageW
-        if (!oPeekMessageW && (msg == WM_KEYDOWN || msg == WM_KEYUP) && IsToggleMenuKey(wParam)) {
+        const bool jrCoopW = self->m_jrdevoCoop.load();
+        if (!oPeekMessageW && (msg == WM_KEYDOWN || msg == WM_KEYUP) && IsToggleMenuKey(wParam, jrCoopW)) {
             if (msg == WM_KEYDOWN && ((lParam & (1L << 30)) == 0)) {
                 bool next = !self->m_visible.load();
                 if (next) self->m_needResetOnOpen.store(true);
@@ -399,7 +404,7 @@ LRESULT CALLBACK OverlayUI::HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                 return 0;
             }
             if (IsMouseOrKeyBlockMsg(msg, wParam)) {
-                if (ShouldQueueForImGui(msg, wParam)) {
+                if (ShouldQueueForImGui(msg, wParam, jrCoopW)) {
                     self->EnqueueInputMsg(msg, wParam, lParam);
                 }
                 return 0;
@@ -417,8 +422,8 @@ void OverlayUI::Render(ID3D11Device* device,
                        ID3D11RenderTargetView* backbufferRTV,
                        LightingConfig& cfg,
                        ShaderTracker& tracker,
-                       DepthCapture& depthCap,
                        Stage3GI& stage3,
+                       DlssEngine& dlss,
                        DxrEngine& dxr,
                        RenderPipeline& pipeline,
                        float fps) {
@@ -463,12 +468,12 @@ void OverlayUI::Render(ID3D11Device* device,
         }
     }
 
-    // Sync string buffers once if empty
-    if (m_hdrPathBuf[0] == '\0' && !cfg.customSkyHdrPath.empty()) {
-        snprintf(m_hdrPathBuf, sizeof(m_hdrPathBuf), "%s", cfg.customSkyHdrPath.c_str());
-    }
-    if (m_injectHashBuf[0] == '\0' && !cfg.injectBeforePSHash.empty()) {
-        snprintf(m_injectHashBuf, sizeof(m_injectHashBuf), "%s", cfg.injectBeforePSHash.c_str());
+    // Sync inject hash buffer once on initial load so user can cleanly clear it
+    if (!m_injectHashSynced) {
+        m_injectHashSynced = true;
+        if (!cfg.injectBeforePSHash.empty()) {
+            snprintf(m_injectHashBuf, sizeof(m_injectHashBuf), "%s", cfg.injectBeforePSHash.c_str());
+        }
     }
 
     ImGui_ImplDX11_NewFrame();
@@ -511,15 +516,34 @@ void OverlayUI::Render(ID3D11Device* device,
     ImGui::SetNextWindowPos(ImVec2(28, 28), ImGuiCond_FirstUseEver);
 
     bool windowOpen = true;
-    if (ImGui::Begin("OpenETS2Lighting 真实光影引擎  [Home/Insert: 隐藏 | F9: 热重载 | F10: 原版对比]###MainWin", &windowOpen)) {
+    const bool jrCoopUI = m_jrdevoCoop.load();
+    const char* winTitle = jrCoopUI
+        ? "OpenETS2Lighting V22.4 光影+DLSS4+自研TAA  [F11/Home: 隐藏 | F9: 重载 | F10: 对比]###MainWin"
+        : "OpenETS2Lighting V22.4 光影+DLSS4+自研TAA  [F11/Home/Insert: 隐藏 | End: 切AA/超分 | F10: 对比]###MainWin";
+    if (ImGui::Begin(winTitle, &windowOpen)) {
+        if (jrCoopUI) {
+            ImGui::TextColored(ImVec4(1.00f, 0.72f, 0.25f, 1.0f),
+                               "检测到外部 dinput8.dll (旧版独立 JRDevo 代理) — 已自动让步避免双 NGX 冲突!");
+            ImGui::TextColored(ImVec4(0.95f, 0.90f, 0.65f, 1.0f),
+                               "请删除游戏目录中的 dinput8.dll (保留 nvngx_dlss.dll)，重启即可解锁 V22.4 单DLL内置 DLSS 4 满血提帧!");
+            ImGui::Separator();
+        }
         // 顶部总开关与状态栏
         ImGui::Checkbox("启用光影总开关 (F10)", &cfg.enabled);
         ImGui::SameLine();
-        ImGui::Checkbox("引擎原生着色器", &cfg.enableShaderOverrides);
+        bool prevOv = cfg.enableShaderOverrides;
+        if (ImGui::Checkbox("引擎原生着色器", &cfg.enableShaderOverrides)) {
+            if (!prevOv && cfg.enableShaderOverrides && tracker.GetOverrideCount() == 0 && device) {
+                int nOv = tracker.ReloadPixelOverrides(device);
+                char msg[128];
+                snprintf(msg, sizeof(msg), "已即时加载 %d 个原生着色器覆盖", nOv);
+                m_statusToast = msg;
+            }
+        }
         ImGui::SameLine();
         ImGui::Checkbox("V14 时域路径追踪", &cfg.enableStage3GI);
 
-        ImGui::Checkbox("左右分屏对比 (左=原版 | 右=V14 路径追踪)", &cfg.splitScreenCompare);
+        ImGui::Checkbox("左右分屏对比 (左=原版 | 右=V22 光影)", &cfg.splitScreenCompare);
         if (cfg.splitScreenCompare) {
             ImGui::SameLine();
             ImGui::SetNextItemWidth(140);
@@ -528,9 +552,10 @@ void OverlayUI::Render(ID3D11Device* device,
 
         size_t ovCount = tracker.GetOverrideCount();
         if (cfg.enabled && cfg.enableStage3GI && stage3.RanThisFrame()) {
+            const char* tierTag = (cfg.s3PerfTier == 0) ? "极致" : (cfg.s3PerfTier == 1 ? "均衡提帧" : "电竞流畅");
             ImGui::TextColored(stage3.IsFrustumValid() ? ImVec4(0.25f, 1.00f, 0.68f, 1.0f) : ImVec4(1.00f, 0.35f, 0.35f, 1.0f),
-                               "V21.0 P2.5全材质+G-Buffer水波+隧道镜面 (注入=%s | P2.5=%zu | Tony=%s | UE5=%s | 大地锁=%s)",
-                               stage3.RanPreAAThisFrame() ? "Pre-AA(TAA同步)" : "Tonemap回退",
+                               "V22.4 单DLL融合引擎 (档位=%s | P2.5=%zu | Tony=%s | UE5=%s | 大地锁=%s)",
+                               tierTag,
                                cfg.enableP2GbufferMaterials ? tracker.GetP2GbufferCount() : 0u,
                                (cfg.s2UseTonyMcMapface && stage3.IsV19TonyReady()) ? "48^3" : "AgX",
                                (cfg.s3UseUE5Atmo && stage3.IsV19UE5Ready()) ? "4-LUT" : "关",
@@ -543,9 +568,43 @@ void OverlayUI::Render(ID3D11Device* device,
                                "原生着色器替换: %zu 个 (请确认着色器已放入 open_lighting\\overrides\\)", ovCount);
         }
 
-        ImGui::Text("帧率: %.1f FPS | 画面: %ux%u | 内部HDR: %ux%u | 引擎: 纯 DX11 零跨桥",
+        ImGui::Text("帧率: %.1f FPS | 显示: %ux%u | 渲染: %ux%u | GI/SSR: %ux%u | 抗锯齿/超分: %s",
                     fps, pipeline.GetWidth(), pipeline.GetHeight(),
-                    stage3.GetFullWidth(), stage3.GetFullHeight());
+                    stage3.GetCapturedWidth() ? stage3.GetCapturedWidth() : stage3.GetFullWidth(),
+                    stage3.GetCapturedHeight() ? stage3.GetCapturedHeight() : stage3.GetFullHeight(),
+                    stage3.GetHalfWidth(), stage3.GetHalfHeight(),
+                    jrCoopUI ? "外部代理" : (dlss.RanThisFrame() ? dlss.GetQualityName() : (cfg.dlssMode > 0 ? "就绪" : "关闭")));
+
+        if (!jrCoopUI) {
+            if (stage3.RanPreAAPrevFrame() && cfg.dlssMode > 0) {
+                ImGui::TextColored(ImVec4(1.00f, 0.48f, 0.25f, 1.0f),
+                                   "提示: 检测到游戏自带 TAA 已开启！请将游戏【抗锯齿】设为【禁用】以解锁内置 DLSS/自研TAA 完整清晰度与帧数！");
+            } else if (dlss.RanThisFrame() && dlss.IsUpscaling()) {
+                double savePct = 100.0 * (1.0 - ((double)dlss.GetRenderW() * (double)dlss.GetRenderH()) /
+                                                std::max(1.0, (double)dlss.GetOutW() * (double)dlss.GetOutH()));
+                ImGui::TextColored(ImVec4(0.28f, 1.00f, 0.55f, 1.0f),
+                                   "%s已生效: %ux%u -> %ux%u (像素 -%.0f%% | %s | 6DOF-MV锁定: 世界%d/车内%d)",
+                                   dlss.RanTaaThisFrame() ? "自研 6-DOF TAAU 超分" : "NVIDIA DLSS 超分",
+                                   dlss.GetRenderW(), dlss.GetRenderH(), dlss.GetOutW(), dlss.GetOutH(),
+                                   savePct, dlss.GetPresetName(),
+                                   dlss.GetLastWorldMatches(), dlss.GetLastCabinMatches());
+                if (dlss.IsAnisotropic1DScale()) {
+                    ImGui::TextColored(ImVec4(1.00f, 0.78f, 0.25f, 1.0f),
+                                       "提帧提示: 游戏内75%%仅缩宽度(%ux%u，像素仅少%.0f%%)！把 config.cfg 改为 r_scale_x 0.67 + r_scale_y 0.67 可像素直降55%%暴涨帧数！",
+                                       dlss.GetRenderW(), dlss.GetRenderH(), savePct);
+                }
+            } else if (dlss.RanThisFrame() && !dlss.IsUpscaling()) {
+                ImGui::TextColored(ImVec4(0.38f, 0.96f, 0.80f, 1.0f),
+                                   "当前 100%% %s (%ux%u | 6DOF-MV锁定: 世界%d/车内%d)%s",
+                                   dlss.RanTaaThisFrame() ? "自研 6-DOF TAA (~0.4ms极速无损)" : "NVIDIA DLAA",
+                                   dlss.GetRenderW(), dlss.GetRenderH(),
+                                   dlss.GetLastWorldMatches(), dlss.GetLastCabinMatches(),
+                                   dlss.RanTaaThisFrame() ? "" : " — 如需大幅提帧，请改 config.cfg r_scale_x/y=0.67 或切到自研TAA!");
+            } else if (cfg.dlssMode > 0) {
+                ImGui::TextColored(ImVec4(0.70f, 0.88f, 1.00f, 1.0f),
+                                   "内置抗锯齿/超分状态: %s", dlss.GetStatusText());
+            }
+        }
         if (stage3.RanThisFrame()) {
             if (stage3.GetLiveRainLevel() > 0.02f) {
                 ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.0f, 1.0f),
@@ -574,8 +633,9 @@ void OverlayUI::Render(ID3D11Device* device,
         ImGui::SameLine();
         if (ImGui::Button("恢复写实默认")) {
             cfg.ResetStage2Defaults();
+            stage3.ResetHistory();
             m_selectedPreset = 0;
-            m_statusToast = "已恢复默认写实参数 (即时生效)";
+            m_statusToast = "已恢复默认写实参数 (保留超分/性能档位)";
         }
         ImGui::SameLine();
         if (ImGui::Button("热重载着色器 (F9)")) {
@@ -592,6 +652,7 @@ void OverlayUI::Render(ID3D11Device* device,
         if (ImGui::Combo("实时预设", &m_selectedPreset, presets, 5)) {
             if (m_selectedPreset < 4) {
                 cfg.ApplyPreset((PresetMode)m_selectedPreset);
+                stage3.ResetHistory();
                 m_statusToast = std::string("已应用实时预设: ") + presets[m_selectedPreset];
             }
         }
@@ -604,16 +665,50 @@ void OverlayUI::Render(ID3D11Device* device,
 
         if (ImGui::BeginTabBar("MainTabs")) {
             // =====================================================================
-            // 标签页 1: V14 纯 DX11 时域路径追踪 (ReSTIR SSPT + SVGF + 物理天空)
+            // 标签页 1: V22.0 DLSS 4 超分提帧 + 次时代光影核心
             // =====================================================================
-            if (ImGui::BeginTabItem("V19 次时代核心 (AAA)")) {
+            if (ImGui::BeginTabItem("V22 超分与核心")) {
+                if (!jrCoopUI) {
+                    ImGui::TextColored(ImVec4(0.30f, 0.98f, 0.76f, 1.0f), "【V22.4 单DLL内置抗锯齿与超分 (NVIDIA DLAA/DLSS 4 + 自研极速 6-DOF TAA/TAAU + 负Mip锐化, End 键切换)】");
+                    const char* dlssModes[] = {
+                        "0: 关闭内置抗锯齿/超分",
+                        "1: NVIDIA DLAA 原生抗锯齿 (RTX显卡, 100%缩放)",
+                        "2: NVIDIA DLSS 4 智能超分提帧 (RTX显卡, 配合 67%/58% 真2D缩放)",
+                        "3: 自研 6-DOF TAA / TAAU 超分 (0.4ms极速零降帧 · 全显卡通用 · 锐利无拖影!)"
+                    };
+                    if (ImGui::Combo("抗锯齿 / 超分模式 [End]", &cfg.dlssMode, dlssModes, 4)) {
+                        dlss.ResetHistory();
+                    }
+                    if (cfg.dlssMode == 1 || cfg.dlssMode == 2) {
+                        const char* dlssPresets[] = {
+                            "0: 驱动自动选择",
+                            "1: Preset K - DLSS 4 Transformer 画质优先 (较吃显卡)",
+                            "2: Preset J - Transformer 极低拖影",
+                            "3: Preset E - 经典 CNN 极速高帧 (提帧2倍 推荐!)",
+                            "4: Preset M - 性能优先模型"
+                        };
+                        ImGui::Combo("DLSS 神经网络模型", &cfg.dlssPreset, dlssPresets, 5);
+                    } else if (cfg.dlssMode == 3) {
+                        ImGui::SliderFloat("自研 TAA 时域稳定度 (越低越防拖影 / 越高越稳细电线)", &cfg.taaStability, 0.50f, 0.95f, "%.2f");
+                    }
+                    ImGui::SliderFloat("AMD RCAS 防振铃锐化 (弥补抗锯齿/超分清晰度)", &cfg.dlssSharpness, 0.00f, 1.00f, "%.2f");
+                    ImGui::SliderFloat("移动 AI 车辆防拖影掩码 (Reactive Bias)", &cfg.dlssReactiveBias, 0.00f, 1.00f, "%.2f");
+                }
+                const char* perfTiers[] = {
+                    "0: 极致画质 (V21.4 全量2级A-Trous+双轴SSR，适合追求极限画质)",
+                    "1: 均衡提帧 (1级A-Trous+智能SSR提速~30%，画质几乎无损，推荐!)",
+                    "2: 电竞流畅 (精简GI/SSR像素量提速~55%，拉满帧数!)"
+                };
+                ImGui::Combo("Stage-3 光影性能档位", &cfg.s3PerfTier, perfTiers, 3);
+                ImGui::Separator();
+
                 ImGui::TextColored(ImVec4(0.28f, 1.00f, 0.68f, 1.0f), "【V19 三大开源 AAA 实时渲染新技术 (纯 DX11 Compute Shader + 3D LUT)】");
                 ImGui::Checkbox("Tony McMapface 48^3 3D LUT 实拍色调映射 (MIT, 关=电影AgX对比)", &cfg.s2UseTonyMcMapface);
                 ImGui::Checkbox("UE5 Hillaire 2020 物理大气 4-LUT + 32^3 3D 体积空气透视 (MIT)", &cfg.s3UseUE5Atmo);
                 ImGui::Checkbox("Intel XeGTAO 弯曲法线 + Therrien 2023 32位有限厚度位掩码 GI (MIT CS)", &cfg.s3UseVBGI);
                 ImGui::Separator();
-                ImGui::TextColored(ImVec4(1.00f, 0.86f, 0.36f, 1.0f), "【V21.0 P2.5 原生全材质引擎 (30核心材质 / 2500+rfx) — 视差路/水波法线/水体/车窗/标线】");
-                ImGui::Checkbox("启用 P2.5 原生全材质引擎 (30 材质，含 G-Buffer 雨滴涟漪/水体/玻璃/路标，关=原版)", &cfg.enableP2GbufferMaterials);
+                ImGui::TextColored(ImVec4(1.00f, 0.86f, 0.36f, 1.0f), "【V21.2 P2.5 原生全材质引擎 (32核心材质 / 2500+rfx) — 零延迟水波/视差路/水体/车窗】");
+                ImGui::Checkbox("启用 P2.5 原生全材质引擎 (32 材质，含零延迟 G-Buffer 雨滴涟漪/水体/玻璃/路标，关=原版)", &cfg.enableP2GbufferMaterials);
                 if (cfg.enableP2GbufferMaterials) {
                     ImGui::SliderFloat("卡车 & NPC 双层汽车清漆与边角抗锯齿", &cfg.p2TruckCoatQuality, 0.00f, 2.00f, "%.2f");
                     ImGui::SliderFloat("柏油/新DLC视差路微法线与 G-Buffer 雨滴涟漪", &cfg.p2RoadMicroNormal, 0.00f, 2.00f, "%.2f");
@@ -694,93 +789,57 @@ void OverlayUI::Render(ID3D11Device* device,
             }
 
             // =====================================================================
-            // 标签页 2: 抗锯齿与画面对比调试
+            // 标签页 2: 屏幕后置 HDR 调色与泛光 (按需零开销，关闭时占 0 MB 显存)
             // =====================================================================
-            if (ImGui::BeginTabItem("抗锯齿与调试")) {
-                ImGui::Checkbox("左右分屏对比 (仅对比后期通道; 对比原生光影请按 F10)", &cfg.splitScreenCompare);
-                if (cfg.splitScreenCompare) {
-                    ImGui::SliderFloat("分屏位置", &cfg.splitPosition, 0.05f, 0.95f, "%.2f");
+            if (ImGui::BeginTabItem("HDR 后期调色")) {
+                ImGui::TextColored(ImVec4(0.45f, 0.90f, 1.00f, 1.0f),
+                                   "【轻量按需 HDR 后期管线 — 已彻底移除旧版 GTAO/IBL/后置TAA/FXAA】");
+                ImGui::TextDisabled("状态: %s (关闭时 0 MB 显存 / 0 帧耗时；仅在需要额外后期 Bloom 或 ACES/AgX 调色时开启)",
+                                    pipeline.GetLastCompileStatus().c_str());
+                ImGui::Separator();
+
+                ImGui::Checkbox("启用屏幕后置 HDR 色调映射与调色", &cfg.enableHDRTonemap);
+                if (cfg.enableHDRTonemap) {
+                    const char* tmModes[] = { "0: ACES Filmic (电影胶片)", "1: AgX (柔和防过曝)", "2: PBR Neutral (自然直出)", "3: Reinhard (经典)" };
+                    int tmMode = (int)cfg.tonemapMode;
+                    if (ImGui::Combo("色调映射曲线", &tmMode, tmModes, 4)) {
+                        cfg.tonemapMode = (TonemapMode)tmMode;
+                    }
+                    ImGui::Checkbox("自动曝光适应 (Auto Exposure)", &cfg.enableAutoExposure);
+                    ImGui::SliderFloat("曝光补偿 (EV)", &cfg.exposureBias, -1.5f, 1.5f, "%.2f");
+                    if (cfg.enableAutoExposure) {
+                        ImGui::SliderFloat("最小曝光下限", &cfg.autoExposureMin, 0.1f, 1.5f, "%.2f");
+                        ImGui::SliderFloat("最大曝光上限", &cfg.autoExposureMax, 1.0f, 4.0f, "%.2f");
+                        ImGui::SliderFloat("曝光适应速度", &cfg.autoExposureSpeed, 0.2f, 5.0f, "%.2f");
+                    }
+                    ImGui::SliderFloat("后期对比度", &cfg.contrast, 0.7f, 1.4f, "%.2f");
+                    ImGui::SliderFloat("后期饱和度", &cfg.saturation, 0.5f, 1.5f, "%.2f");
+                    ImGui::SliderFloat("后期色温", &cfg.temperature, -0.5f, 0.5f, "%.2f");
+                    ImGui::SliderFloat("后期色调", &cfg.tint, -0.5f, 0.5f, "%.2f");
+                    ImGui::Separator();
+                    ImGui::Checkbox("启用 Karis 多级 HDR 泛光 (Bloom)", &cfg.enableBloom);
+                    if (cfg.enableBloom) {
+                        ImGui::SliderFloat("泛光阈值 (Threshold)", &cfg.bloomThreshold, 0.30f, 2.00f, "%.2f");
+                        ImGui::SliderFloat("泛光强度 (Intensity)", &cfg.bloomIntensity, 0.00f, 1.00f, "%.2f");
+                        ImGui::SliderFloat("柔光膝部 (Soft Knee)", &cfg.bloomKnee, 0.10f, 1.00f, "%.2f");
+                        ImGui::SliderFloat("泛光扩散半径", &cfg.bloomRadius, 0.50f, 2.00f, "%.2f");
+                    }
                 }
                 ImGui::Separator();
-                ImGui::Checkbox("启用 FXAA 3.11 边缘抗锯齿 (若游戏已开 SMAA/TAA 建议关闭)", &cfg.enableFXAA);
-                ImGui::SliderFloat("FXAA 质量", &cfg.fxaaQuality, 0.0f, 1.0f, "%.2f");
+                ImGui::Checkbox("AMD FidelityFX CAS 后期清晰锐化 (独立按需)", &cfg.enableCAS);
+                if (cfg.enableCAS) {
+                    ImGui::SliderFloat("CAS 锐化强度", &cfg.casSharpness, 0.0f, 1.0f, "%.2f");
+                }
                 ImGui::Separator();
-                ImGui::Checkbox("启用后置时域 AA (若游戏已开原生 TAA 请关闭，避免拖影)", &cfg.enableTAA);
-                ImGui::SliderFloat("时域混合权重", &cfg.taaFeedback, 0.0f, 0.90f, "%.2f");
-                ImGui::SliderFloat("方差防拖影裁剪", &cfg.taaVarianceClamp, 0.5f, 2.5f, "%.2f");
-                ImGui::Separator();
-                const char* debugViews[] = {
+                const char* hdrDbg[] = {
                     "0: 正常最终画面",
-                    "1: 线性深度缓冲 (兼容模式)",
-                    "2: 视图法线重建 (兼容模式)",
-                    "3: 旧版屏幕 GTAO 遮蔽图",
-                    "4: 旧版 HDR + IBL 中间图",
-                    "5: 旧版 Bloom 泛光图"
+                    "5: 仅看 HDR Bloom 泛光提取层"
                 };
-                ImGui::Combo("调试视图", &cfg.debugView, debugViews, 6);
+                int dbgSel = (cfg.debugView == 5) ? 1 : 0;
+                if (ImGui::Combo("HDR 调试视图", &dbgSel, hdrDbg, 2)) {
+                    cfg.debugView = (dbgSel == 1) ? 5 : 0;
+                }
                 ImGui::Checkbox("后备缓冲为 sRGB 色彩空间", &cfg.inputIsSRGB);
-                ImGui::EndTabItem();
-            }
-
-            // =====================================================================
-            // 标签页 3: 兼容后期模式（旧版 Stage-1 屏幕滤镜，默认全关，避免与阶段二叠加或产生鬼影）
-            // =====================================================================
-            if (ImGui::BeginTabItem("兼容后期模式 (旧版)")) {
-                ImGui::TextColored(ImVec4(1.0f, 0.80f, 0.35f, 1.0f),
-                                   "说明: 阶段二原生光影已激活时，无需开启本页旧版屏幕后期！");
-                ImGui::TextDisabled("开启旧版屏幕 GTAO/IBL 会额外拷贝深度缓冲并略微降帧，且屏幕后置 AO 会叠在 UI 上。");
-                ImGui::TextDisabled("如需调整车底阴影，请直接用第一页的【车底/轮胎原生接触 AO】滑块（零鬼影、不穿帮）。");
-                ImGui::Separator();
-
-                if (ImGui::CollapsingHeader("旧版屏幕 GTAO (已默认关闭时域拖尾防鬼影)")) {
-                    ImGui::Checkbox("启用旧版屏幕后置 GTAO", &cfg.enableGTAO);
-                    ImGui::SliderFloat("驾驶室分界 (米)", &cfg.aoCabinDistance, 0.8f, 6.0f);
-                    ImGui::SliderFloat("驾驶室 AO 半径", &cfg.aoCabinRadius, 0.05f, 1.0f);
-                    ImGui::SliderFloat("驾驶室 AO 强度", &cfg.aoCabinIntensity, 0.0f, 2.5f);
-                    ImGui::SliderFloat("车外 AO 半径", &cfg.aoExteriorRadius, 0.3f, 4.0f);
-                    ImGui::SliderFloat("车外 AO 强度", &cfg.aoExteriorIntensity, 0.0f, 2.5f);
-                    ImGui::SliderFloat("时域平滑 (0=纯空间零鬼影)", &cfg.aoTemporalBlend, 0.0f, 0.85f);
-                    ImGui::SliderInt("采样步数", &cfg.aoSamples, 2, 10);
-                    ImGui::Checkbox("反转深度 Reversed-Z", &cfg.reversedZ);
-
-                    ImGui::Text("深度通道选择:");
-                    if (ImGui::RadioButton("自动选择主场景深度", cfg.depthPassOverride == -1)) {
-                        cfg.depthPassOverride = -1;
-                    }
-                    auto depthPasses = depthCap.GetLastFramePasses();
-                    for (const auto& dp : depthPasses) {
-                        char label[160];
-                        snprintf(label, sizeof(label), "通道 #%d: %ux%u | %u 绘制 | %s%s",
-                                 dp.passIndex, dp.width, dp.height, dp.drawCalls,
-                                 dp.clearedMidFrame ? "中途清空" : "保留至呈现",
-                                 dp.selected ? " [当前]" : "");
-                        if (ImGui::RadioButton(label, cfg.depthPassOverride == dp.passIndex)) {
-                            cfg.depthPassOverride = dp.passIndex;
-                        }
-                    }
-                }
-
-                if (ImGui::CollapsingHeader("旧版屏幕后置 IBL 与自定义天空")) {
-                    ImGui::Checkbox("启用旧版屏幕后置 PBR + IBL", &cfg.enableIBL);
-                    ImGui::SliderFloat("漫反射补光", &cfg.iblDiffuseStrength, 0.0f, 1.0f);
-                    ImGui::SliderFloat("镜面反射", &cfg.iblSpecularStrength, 0.0f, 1.2f);
-                    ImGui::SliderFloat("太阳高度角", &cfg.skySunElevation, -15.0f, 85.0f);
-                    ImGui::SliderFloat("太阳方位角", &cfg.skySunAzimuth, 0.0f, 360.0f);
-                    ImGui::InputText("自定义 .hdr 天空路径", m_hdrPathBuf, sizeof(m_hdrPathBuf));
-                    if (ImGui::Button("加载 HDR 天空")) cfg.customSkyHdrPath = m_hdrPathBuf;
-                    ImGui::SameLine();
-                    if (ImGui::Button("恢复程序化天空")) { m_hdrPathBuf[0] = '\0'; cfg.customSkyHdrPath.clear(); }
-                }
-
-                if (ImGui::CollapsingHeader("旧版屏幕后置 HDR 调色")) {
-                    ImGui::Checkbox("启用旧版屏幕后置 HDR 调色", &cfg.enableHDRTonemap);
-                    ImGui::SliderFloat("旧版曝光补偿", &cfg.exposureBias, -1.5f, 1.5f);
-                    ImGui::Checkbox("旧版后置 Bloom", &cfg.enableBloom);
-                    ImGui::SliderFloat("旧版 Bloom 强度", &cfg.bloomIntensity, 0.0f, 1.0f);
-                    ImGui::SliderFloat("旧版对比度", &cfg.contrast, 0.7f, 1.4f);
-                    ImGui::SliderFloat("旧版饱和度", &cfg.saturation, 0.5f, 1.5f);
-                }
-
                 ImGui::EndTabItem();
             }
 
