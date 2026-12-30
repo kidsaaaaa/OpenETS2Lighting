@@ -200,6 +200,8 @@ bugs/                 已知问题、根因分析与修复记录
 
 代码以 **MIT License** 发布，见 [LICENSE](LICENSE)。
 
+未经书面许可，禁止商业用途（禁止销售或付费套餐）。
+
 本项目与 SCS Software 无关，不包含任何游戏资源文件，使用需自备正版游戏 —— 详见 [DISCLAIMER.md](DISCLAIMER.md)。
 
 ---
