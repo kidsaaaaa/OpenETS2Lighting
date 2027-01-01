@@ -20,6 +20,10 @@ cbuffer OLStage2 : register(b13) {
     float4 ol_p7; // x=p2FoliageVolume, y=elapsedSec, z=hasRoadWorldMatrix, w=p2WaterGlassQuality
 };
 
+cbuffer OLObjMV : register(b11) {
+    float4 ol_objInfo; // V23.0 x=objId (1..255, 0=static/untracked), yzw=reserved
+};
+
 SamplerState s0 : register(s0);
 Texture2D<float4> t6 : register(t6);
 
@@ -36,6 +40,7 @@ struct PSOut {
     float4 o1 : SV_Target1;
     float4 o2 : SV_Target2;
     uint4  o3 : SV_Target3;
+    float2 o4 : SV_Target4; // V23.0 Per-Object 3D MV tag: (objId, svPos.z)
 };
 
 float Luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
@@ -43,7 +48,7 @@ float Luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
 PSOut main(PSIn i) {
     PSOut o;
 
-    float3 N      = normalize(i.normV);
+    float3 N      = normalize(i.normV + 1e-6);
     float3 dNdx   = ddx(N);
     float3 dNdy   = ddy(N);
     float  curvVar = saturate(sqrt(max(dot(dNdx, dNdx) + dot(dNdy, dNdy), 0.0)) * 2.6 - 0.04);
@@ -105,5 +110,6 @@ PSOut main(PSIn i) {
     uint wetPacked = (uint)min(cb0[2].x * 4096.0, 16383.0);
     uint flagBit   = ((uint)cb0[3].x) & 1u;
     o.o3 = uint4(0u, 0u, wetPacked << 2, 8064u | (flagBit << 13));
+    o.o4 = float2(ol_objInfo.x, i.svPos.z);
     return o;
 }

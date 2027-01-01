@@ -7,10 +7,9 @@
 
 namespace {
 
-HMODULE g_selfModule = nullptr;
 HMODULE g_realDxgi = nullptr;
 std::wstring g_dllDir;
-std::mutex g_loadMutex;
+std::recursive_mutex g_loadMutex;
 
 using PFN_CreateDXGIFactory = HRESULT(WINAPI*)(REFIID, void**);
 using PFN_CreateDXGIFactory1 = HRESULT(WINAPI*)(REFIID, void**);
@@ -41,15 +40,15 @@ std::wstring GetModuleDir(HMODULE mod) {
 }
 
 void EnsureRealDxgiLoaded() {
-    std::lock_guard<std::mutex> lock(g_loadMutex);
+    std::lock_guard<std::recursive_mutex> lock(g_loadMutex);
     if (g_realDxgi) return;
 
-    // V22.4: Initialize logger & MinHook outside DllMain (zero file I/O or hooks under Windows Loader Lock!)
+    // V22.5: Initialize logger & MinHook outside DllMain (zero file I/O or hooks under Windows Loader Lock!)
     static bool s_coreInited = false;
     if (!s_coreInited) {
         s_coreInited = true;
         ol::Logger::Init(g_dllDir);
-        ol::Logger::Info("OpenETS2Lighting V22.4 dxgi.dll initialized.");
+        ol::Logger::Info("OpenETS2Lighting V25.4 dxgi.dll initialized.");
         ol::D3D11Hooks::Initialize(g_dllDir);
     }
 
@@ -165,7 +164,6 @@ HRESULT WINAPI Proxy_DXGID3D10RegisterLayers(const void* a, UINT b) {
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     (void)lpvReserved;
     if (fdwReason == DLL_PROCESS_ATTACH) {
-        g_selfModule = hinstDLL;
         DisableThreadLibraryCalls(hinstDLL);
         g_dllDir = GetModuleDir(hinstDLL);
         // V22.4: Defer Logger/Config/MinHook init to first DXGI export call (outside Windows Loader Lock!)

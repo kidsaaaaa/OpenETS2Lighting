@@ -331,34 +331,41 @@ void RenderPipeline::ReleaseHdrAuxTargets() {
     m_lumAdapt[0].Release();
     m_lumAdapt[1].Release();
     m_hdrAuxReady = false;
+    m_lumAdaptValid = false;
     m_hdrAuxW = m_hdrAuxH = 0;
 }
 
 void RenderPipeline::ReleaseSizeDependentResources() {
     m_sceneCopy.Release();
+    m_sceneCopySrvFmt = DXGI_FORMAT_UNKNOWN;
     ReleaseHdrAuxTargets();
 }
 
-bool RenderPipeline::EnsureSceneCopy(uint32_t width, uint32_t height, DXGI_FORMAT bbFmt) {
+bool RenderPipeline::EnsureSceneCopy(uint32_t width, uint32_t height, DXGI_FORMAT bbFmt, DXGI_FORMAT rtvFmt) {
     DXGI_FORMAT copyFmt = (bbFmt == DXGI_FORMAT_UNKNOWN) ? DXGI_FORMAT_R8G8B8A8_UNORM : bbFmt;
+    const bool rtvIsSRGB = (rtvFmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || rtvFmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+
+    // V22.5 Fix: Map _TYPELESS backbuffers using the RTV's concrete sRGB/UNORM view format so hardware sRGB decode
+    // matches bbIsHW_SRGB (eliminates double-gamma washout on _TYPELESS + _SRGB swapchains!).
+    DXGI_FORMAT srvFmt = copyFmt;
+    if (copyFmt == DXGI_FORMAT_R8G8B8A8_TYPELESS)          srvFmt = rtvIsSRGB ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
+    else if (copyFmt == DXGI_FORMAT_B8G8R8A8_TYPELESS)     srvFmt = rtvIsSRGB ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_B8G8R8A8_UNORM;
+    else if (copyFmt == DXGI_FORMAT_R10G10B10A2_TYPELESS)  srvFmt = DXGI_FORMAT_R10G10B10A2_UNORM;
+    else if (copyFmt == DXGI_FORMAT_R16G16B16A16_TYPELESS) srvFmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
+
     if (m_sceneCopy.tex && m_sceneCopy.srv &&
-        m_sceneCopy.w == width && m_sceneCopy.h == height && m_sceneCopy.fmt == copyFmt) {
+        m_sceneCopy.w == width && m_sceneCopy.h == height &&
+        m_sceneCopy.fmt == copyFmt && m_sceneCopySrvFmt == srvFmt) {
         return true;
     }
     m_sceneCopy.Release();
+    m_sceneCopySrvFmt = DXGI_FORMAT_UNKNOWN;
     D3D11_TEXTURE2D_DESC td{};
     td.Width = width; td.Height = height; td.MipLevels = 1; td.ArraySize = 1;
     td.Format = copyFmt; td.SampleDesc.Count = 1;
     td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     if (FAILED(m_device->CreateTexture2D(&td, nullptr, &m_sceneCopy.tex))) return false;
-
-    // Map _TYPELESS backbuffer formats to a valid concrete SRV format (CreateShaderResourceView(nullptr) fails on TYPELESS!)
-    DXGI_FORMAT srvFmt = copyFmt;
-    if (copyFmt == DXGI_FORMAT_R8G8B8A8_TYPELESS)          srvFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
-    else if (copyFmt == DXGI_FORMAT_B8G8R8A8_TYPELESS)     srvFmt = DXGI_FORMAT_B8G8R8A8_UNORM;
-    else if (copyFmt == DXGI_FORMAT_R10G10B10A2_TYPELESS)  srvFmt = DXGI_FORMAT_R10G10B10A2_UNORM;
-    else if (copyFmt == DXGI_FORMAT_R16G16B16A16_TYPELESS) srvFmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
 
     D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
     sd.Format = srvFmt;
@@ -369,6 +376,7 @@ bool RenderPipeline::EnsureSceneCopy(uint32_t width, uint32_t height, DXGI_FORMA
         return false;
     }
     m_sceneCopy.w = width; m_sceneCopy.h = height; m_sceneCopy.fmt = copyFmt;
+    m_sceneCopySrvFmt = srvFmt;
     return true;
 }
 
@@ -437,8 +445,17 @@ void RenderPipeline::Execute(ID3D11DeviceContext* ctx,
     m_height   = bbDesc.Height;
     m_bbFormat = bbDesc.Format;
 
+    D3D11_RENDER_TARGET_VIEW_DESC rtvDesc{};
+    backbufferRTV->GetDesc(&rtvDesc);
+    const DXGI_FORMAT effRtvFmt = (rtvDesc.Format != DXGI_FORMAT_UNKNOWN) ? rtvDesc.Format : bbDesc.Format;
+    const bool bbIsHW_SRGB = (effRtvFmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+                              effRtvFmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+
     if (!EnsureSharedStatesAndShaders()) return;
-    if (!EnsureSceneCopy(m_width, m_height, m_bbFormat)) return;
+    if (!EnsureSceneCopy(m_width, m_height, m_bbFormat, effRtvFmt)) return;
+    if (!wantHDR && m_hdrAuxReady) {
+        ReleaseHdrAuxTargets();
+    }
     if (wantHDR && !EnsureHdrAuxTargets(m_width, m_height)) return;
     m_lastCompileStatus = wantHDR ? "Stage-1 HDR shaders OK (active)" : "Stage-1 CAS OK (active)";
 
@@ -461,11 +478,8 @@ void RenderPipeline::Execute(ID3D11DeviceContext* ctx,
     ctx->PSSetSamplers(0, 2, samps);
     ctx->PSSetConstantBuffers(0, 1, &m_frameCB);
 
-    D3D11_RENDER_TARGET_VIEW_DESC rtvDesc{};
-    backbufferRTV->GetDesc(&rtvDesc);
-    const DXGI_FORMAT effRtvFmt = (rtvDesc.Format != DXGI_FORMAT_UNKNOWN) ? rtvDesc.Format : bbDesc.Format;
-    const bool bbIsHW_SRGB = (effRtvFmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
-                              effRtvFmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+    const float aeMin = std::max(0.05f, cfg.autoExposureMin);
+    const float aeMax = std::max(aeMin, cfg.autoExposureMax);
 
     FrameConstants fc{};
     fc.resolution[0]    = (float)m_width;
@@ -482,14 +496,14 @@ void RenderPipeline::Execute(ID3D11DeviceContext* ctx,
     fc.hdrParams0[1]    = cfg.enableAutoExposure ? 1.0f : 0.0f;
     fc.hdrParams0[2]    = cfg.exposureBias;
     fc.hdrParams0[3]    = cfg.autoExposureSpeed;
-    fc.hdrParams1[0]    = cfg.autoExposureMin;
-    fc.hdrParams1[1]    = cfg.autoExposureMax;
+    fc.hdrParams1[0]    = aeMin;
+    fc.hdrParams1[1]    = aeMax;
     fc.hdrParams1[2]    = cfg.enableBloom ? 1.0f : 0.0f;
     fc.hdrParams1[3]    = cfg.bloomIntensity;
     fc.bloomParams[0]   = cfg.bloomThreshold;
     fc.bloomParams[1]   = cfg.bloomKnee;
     fc.bloomParams[2]   = cfg.bloomRadius;
-    fc.bloomParams[3]   = 1.0f;
+    fc.bloomParams[3]   = m_lumAdaptValid ? 1.0f : 0.0f;
     fc.gradeParams[0]   = (float)(int)cfg.tonemapMode;
     fc.gradeParams[1]   = cfg.contrast;
     fc.gradeParams[2]   = cfg.saturation;
@@ -541,6 +555,9 @@ void RenderPipeline::Execute(ID3D11DeviceContext* ctx,
             ctx->PSSetShaderResources(0, 2, lumSRVs);
             ctx->Draw(3, 0);
             unbind();
+            m_lumAdaptValid = true;
+        } else {
+            m_lumAdaptValid = false;
         }
 
         ID3D11ShaderResourceView* adaptSRV = cfg.enableAutoExposure ? m_lumAdapt[curIdx].srv : m_dummyBlackSRV;

@@ -54,7 +54,7 @@ float4 main(PSIn i) : SV_Target {
     float pAlbedoExp  = hasOL ? lerp(1.0, ol_p0.w, 0.55) : 1.08;
     float pClearcoat  = hasOL ? ol_p1.z : 1.75;
 
-    float2 screenUV = (i.projScreen.yz / i.projScreen.x) * cb0[6].xy;
+    float2 screenUV = (i.projScreen.yz / max(abs(i.projScreen.x), 1e-6)) * (i.projScreen.x >= 0.0 ? 1.0 : -1.0) * cb0[6].xy;
     int2 px = int2(((1.0 / cb0[7].zw) * cb0[7].xy) * screenUV);
 
     float4 diffOcc    = g_lightDiff.Load(int3(px, 0));
@@ -105,13 +105,13 @@ float4 main(PSIn i) : SV_Target {
     worldR.x = dot(cb0[0].xyz, viewR);
     worldR.y = dot(cb0[1].xyz, viewR) * yBoost;
     worldR.z = dot(cb0[2].xyz, viewR);
-    float3 worldRDir = normalize(worldR);
+    float3 worldRDir = normalize(worldR + 1e-6);
 
     float3 worldN = normalize(float3(
         dot(cb0[0].xyz, viewN),
         dot(cb0[1].xyz, viewN),
         dot(cb0[2].xyz, viewN)
-    ));
+    ) + 1e-6);
 
     float3 albedo = pow(max(rawAlbedo, 1e-4), pAlbedoExp);
 

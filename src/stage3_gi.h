@@ -50,17 +50,21 @@ public:
     void CaptureRoadViewMatrixOnce(ID3D11DeviceContext* ctx, uint32_t elemCount);
     bool HasCapturedWorldCamThisFrame() const { return m_worldCapturedThisFrame; }
     bool HasCapturedCamPosCB() const { return m_hasCapturedCamPosCB && m_capturedCamPosCB != nullptr; }
+    bool HasFreshCamPosCB() const { return HasCapturedCamPosCB() && m_camPosAgeFrames <= 1u; }
     bool HasCapturedCamPosThisFrame() const { return m_camPosCapturedThisFrame; }
     bool HasCapturedRoadViewThisFrame() const { return m_roadViewCapturedThisFrame; }
     bool HasCapturedRainComposeCB() const { return m_hasRainComposeCB && m_capturedComposeCB != nullptr; }
     void BindWorldCamCBToSlot(ID3D11DeviceContext* ctx, UINT slot) const;
 
     // Called right before 79a2a2f2 (def.tonemap) draw: returns enhanced HDR SRV to bind to t0 (or nullptr on skip)
+    // V22.5: Optional displayW/displayH normalize >100% supersampling (e.g. 3840x2880 -> 2560x1440) to exact square-pixel Stage-3 targets!
     ID3D11ShaderResourceView* ExecuteBeforeTonemap(ID3D11DeviceContext* ctx,
                                                    ID3D11ShaderResourceView* origHdrSRV,
                                                    const LightingConfig& cfg,
                                                    uint32_t frameIndex,
-                                                   DxrEngine* dxr = nullptr);
+                                                   DxrEngine* dxr = nullptr,
+                                                   uint32_t displayW = 0,
+                                                   uint32_t displayH = 0);
 
     // Releases frame-held G-Buffer SRV references safely at Present
     void EndFrameReleaseRefs();
@@ -97,15 +101,37 @@ public:
     uint32_t GetHalfHeight() const { return m_halfH; }
     bool  HasLiveSun() const { return m_liveHasSun; }
     bool  IsFrustumValid() const { return m_liveFrustumOK; }
+    float GetLiveAvgLum() const { return m_liveAvgLum; }
     float GetLiveSunElevDeg() const { return m_liveSunElevDeg; }
     float GetLiveSunForward() const { return m_liveSunForward; }
     float GetLiveRainLevel() const { return m_liveRainLevel; }
+    float GetLiveWetDeposit() const { return m_liveWetDeposit; }
+    float GetLiveDaylight() const { return m_liveDaylight; }
     float GetLiveCabinRatio() const { return m_liveCabinRatio; }
+    float GetLiveSunFraction() const { return m_liveSunFraction; }
+    // V24.2: Instant weather/moisture/IBL convergence helper for automated all-weather benchmark capture
+    void SnapLiveStateForCapture() {
+        m_liveWetDeposit = m_liveRainLevel;
+        auto smooth01 = [](float e0, float e1, float x) {
+            float t = (x - e0) / (e1 - e0);
+            if (t < 0.0f) t = 0.0f;
+            if (t > 1.0f) t = 1.0f;
+            return t * t * (3.0f - 2.0f * t);
+        };
+        float lumDay = smooth01(0.025f, 0.24f, m_liveAvgLum);
+        float sunDay = m_liveHasSun ? smooth01(-4.0f, 8.0f, m_liveSunElevDeg) : 0.0f;
+        m_liveDaylight = (lumDay > sunDay * 0.90f * smooth01(0.003f, 0.015f, m_liveAvgLum))
+                       ? lumDay : (sunDay * 0.90f * smooth01(0.003f, 0.015f, m_liveAvgLum));
+        m_pbrIblValid  = false; // Force immediate Split-Sum PBR IBL refresh on new skybox!
+        m_ue5LiveValid = false; // Force immediate UE5 SkyView + 3D AerialVolume refresh!
+    }
+    bool  HasCapturedLightDiffThisFrame() const { return m_hasCapLightDiffThisFrame; }
     ID3D11ShaderResourceView* GetTonyLUTSRV() const { return m_tonyLUTSRV; }
     ID3D11SamplerState*       GetLinearClampSampler() const { return m_linClamp; }
     bool IsV19UE5Ready() const { return m_ue5ShadersOK && m_ue5AerialVolume.srv != nullptr; }
     bool IsV19VBGIReady() const { return m_vbgiShadersOK && m_bentNormal.srv != nullptr; }
     bool IsV19TonyReady() const { return m_tonyLUTSRV != nullptr; }
+    bool IsV24PbrIblReady() const { return m_pbrShadersOK && m_pbrIblValid && m_pbrPrefilterCube.srv != nullptr && m_pbrBrdfLUT.srv != nullptr; }
 
     // Diagnostic SRV accessors for automated GPU verification harness
     ID3D11Texture2D* GetEnhancedHDRTex() const { return m_hdrEnhanced.tex; }
@@ -115,6 +141,8 @@ public:
     ID3D11Texture2D* GetBentNormalTex()  const { return m_bentNormal.tex; }
     ID3D11Texture2D* GetUE5SkyViewTex()  const { return m_ue5SkyView.tex; }
     ID3D11Texture3D* GetUE5AerialTex()   const { return m_ue5AerialVolume.tex; }
+    ID3D11Texture2D* GetPbrPrefilterCubeTex() const { return m_pbrPrefilterCube.tex; }
+    ID3D11Texture2D* GetPbrBrdfLutTex() const { return m_pbrBrdfLUT.tex; }
     ID3D11Texture2D* GetCurrentMomentsTex() const {
         uint32_t lastWritten = m_hasHistory ? (m_histIndex ^ 1u) : 0u;
         return m_histMoments[lastWritten].tex;
@@ -142,18 +170,31 @@ private:
         bool Create(ID3D11Device* dev, uint32_t width, uint32_t height, uint32_t depth, DXGI_FORMAT fmt);
         void Release();
     };
+    struct CubeRT {
+        static constexpr uint32_t kMaxMips = 5;
+        ID3D11Texture2D* tex = nullptr;
+        ID3D11ShaderResourceView* srv = nullptr;
+        ID3D11UnorderedAccessView* mipUAV[kMaxMips] = {};
+        uint32_t dim = 0;
+        uint32_t mips = 0;
+        bool Create(ID3D11Device* dev, uint32_t faceDim, uint32_t mipLevels, DXGI_FORMAT fmt);
+        void Release();
+    };
 
     bool CompilePS(const std::wstring& diskPath, const char* entry, ID3D11PixelShader** outPS);
     bool CompileCS(const std::wstring& diskPath, const char* embeddedSrc, const char* dbgName,
                    const char* entry, ID3D11ComputeShader** outCS);
     bool InitTonyMcMapfaceLUT();
     bool EnsureUE5StaticLUTs(ID3D11DeviceContext* ctx);
+    bool EnsurePbrIblResources(ID3D11DeviceContext* ctx);
     bool EnsureCapturedCB(UINT byteWidth);
+    bool EnsureCachedFogCB(UINT byteWidth);
     bool EnsureCapturedWorldCB(UINT byteWidth);
     bool EnsureCapturedCamPosCB(UINT byteWidth);
     bool EnsureCapturedRoadViewCB(UINT byteWidth);
+    bool EnsureLightDiffCopy(uint32_t width, uint32_t height, DXGI_FORMAT srcFmt);
     bool EnsureMetaTargets();
-    bool EnsureTargets(uint32_t fullW, uint32_t fullH, int perfTier);
+    bool EnsureTargets(uint32_t fullW, uint32_t fullH, int perfTier, uint32_t displayW = 0, uint32_t displayH = 0);
     void ReleaseTargets();
 
     ID3D11Device* m_device = nullptr;
@@ -185,20 +226,29 @@ private:
     ID3D11PixelShader*  m_psBlurShaftsV = nullptr;
     ID3D11PixelShader*  m_psCompositeHDR = nullptr;
 
-    // V19 Pure DX11 Compute Shaders (UE5 Hillaire 4-LUT + Intel XeGTAO Bent Normals & Therrien 2023 VBGI)
+    // V19/V24 Pure DX11 Compute Shaders (UE5 Hillaire 4-LUT + Intel XeGTAO/VBGI + Split-Sum PBR IBL)
     ID3D11ComputeShader* m_csUE5Transmittance = nullptr;
     ID3D11ComputeShader* m_csUE5MultiScatter  = nullptr;
     ID3D11ComputeShader* m_csUE5SkyView       = nullptr;
     ID3D11ComputeShader* m_csUE5AerialVolume  = nullptr;
     ID3D11ComputeShader* m_csVBGIMain         = nullptr;
     ID3D11ComputeShader* m_csVBGIBentDenoise  = nullptr;
+    ID3D11ComputeShader* m_csPbrBrdfLUT       = nullptr;
+    ID3D11ComputeShader* m_csPbrPrefilter     = nullptr;
+    ID3D11ComputeShader* m_csPbrIrradiance    = nullptr;
     bool                 m_ue5ShadersOK       = false;
     bool                 m_vbgiShadersOK      = false;
+    bool                 m_pbrShadersOK       = false;
     bool                 m_ue5StaticReady     = false;
+    bool                 m_pbrBrdfReady       = false;
+    bool                 m_pbrIblValid        = false;
+    void*                m_lastIblCubePtr     = nullptr;
+    uint32_t             m_lastIblUpdateFrame = 0;
 
-    // V19 Constant Buffers & 3D Textures
+    // V19/V24 Constant Buffers & 3D Textures
     ID3D11Buffer*             m_ue5AtmoCB   = nullptr;
     ID3D11Buffer*             m_vbgiCB      = nullptr;
+    ID3D11Buffer*             m_pbrIblCB    = nullptr;
     ID3D11Texture3D*          m_tonyLUTTex  = nullptr;
     ID3D11ShaderResourceView* m_tonyLUTSRV  = nullptr;
     ID3D11Texture3D*          m_dummy3DTex  = nullptr;
@@ -233,6 +283,8 @@ private:
     UINT                     m_camPosCBNumConsts = 4096;
     bool                     m_hasCapturedCamPosCB = false;
     bool                     m_camPosCapturedThisFrame = false;
+    uint32_t                 m_camPosAgeFrames = 999u;
+    uint64_t                 m_camPosCapArea = 0;
     bool                     m_loggedCamPosCBInfo = false;
     // V21.2 Sunny-Day Full-Res Road VS CB0 Capture (exact current-frame WorldToView 3x3 for 6-DOF SVGF!)
     ID3D11Buffer*            m_capturedRoadViewCB = nullptr;
@@ -241,10 +293,13 @@ private:
     UINT                     m_roadViewCBNumConsts = 4096;
     bool                     m_hasCapturedRoadViewCB = false;
     bool                     m_roadViewCapturedThisFrame = false;
+    uint64_t                 m_roadViewCapArea = 0;
     bool                     m_loggedRoadViewCBInfo = false;
     uint64_t                 m_initTickMs = 0;
     ID3D11Texture2D*         m_dummyTex = nullptr;
     ID3D11ShaderResourceView* m_dummySRV = nullptr;
+    ID3D11Texture2D*         m_dummyAlphaOneTex = nullptr;
+    ID3D11ShaderResourceView* m_dummyAlphaOneSRV = nullptr;
     ID3D11Texture2D*         m_dummyCubeTex = nullptr;
     ID3D11ShaderResourceView* m_dummyCubeSRV = nullptr;
     ID3D11Texture2D*         m_dummyUintTex = nullptr;
@@ -256,11 +311,30 @@ private:
     ID3D11ShaderResourceView* m_capSpecGloss  = nullptr; // t13
     ID3D11ShaderResourceView* m_capAlbedoAO   = nullptr; // t14
     ID3D11ShaderResourceView* m_capPackedMeta = nullptr; // t15
+    // V23.0 Safe GPU-to-GPU snapshot of ETS2 real CSM g_lightDiff (t10 at compose -> t15 in Stage-3 composite!)
+    ID3D11Texture2D*          m_capLightDiffTex  = nullptr;
+    ID3D11ShaderResourceView* m_capLightDiffSRV  = nullptr;
+    uint32_t                  m_capLightDiffW    = 0;
+    uint32_t                  m_capLightDiffH    = 0;
+    DXGI_FORMAT               m_capLightDiffFmt  = DXGI_FORMAT_UNKNOWN;
+    bool                      m_hasCapLightDiffThisFrame = false;
+    bool                      m_loggedLightDiffCap       = false;
     uint32_t m_capW = 0, m_capH = 0;
     bool m_hasCapturedGBuffer = false;
     bool m_hasCapturedCB = false;
     bool m_hasRainComposeCB = false;
     int  m_cbLayout = 0; // 0=24f840f1 planar rain, 1=99d7c8e7 fog/sunny, 2=747b5579 non-planar rain
+    // V25.4/V25.5 Seamless Tunnel Continuity: persistent cached 99d7c8e7 frustum/sun CB0 + normDepth SRV
+    // reused when Prism3D skips MainFog inside tunnels (6c5eb047 binds t13..t15 but NOT t12 normDepth!)
+    ID3D11Buffer* m_cachedFogCB = nullptr;
+    UINT     m_cachedFogSize = 0;
+    UINT     m_cachedFogFirstConst = 0;
+    UINT     m_cachedFogNumConsts = 4096;
+    uint32_t m_cachedFogW = 0, m_cachedFogH = 0;
+    bool     m_hasCachedFogCB = false;
+    ID3D11ShaderResourceView* m_cachedNormDepthSRV = nullptr;
+    uint32_t m_cachedNormDepthW = 0, m_cachedNormDepthH = 0;
+    bool     m_loggedTunnelFallback = false;
     bool m_ranThisFrame = false;
     bool m_ranPreAAThisFrame = false;
     bool m_ranPreAAPrevFrame = false;
@@ -268,12 +342,17 @@ private:
     float m_curJitX = 0.0f, m_curJitY = 0.0f;
     float m_prevJitX = 0.0f, m_prevJitY = 0.0f;
 
-    // Double-buffered SVGF temporal history state
+    // Double-buffered SVGF temporal history state (V22.5: independent GI/Refl history flags!)
     uint32_t m_histIndex = 0;
     bool     m_hasHistory = false;
+    bool     m_hasGIHistory = false;
+    bool     m_hasReflHistory = false;
     bool     m_hasPrevMetaFrame = false;
+    bool     m_ue5LiveValid = false;
     uint32_t m_lastExecFrame = 0;
     int      m_activePerfTier = -1;
+    uint32_t m_targetDisplayW = 0;
+    uint32_t m_targetDisplayH = 0;
 
     // Render targets
     uint32_t m_fullW = 0, m_fullH = 0;
@@ -295,7 +374,11 @@ private:
     float    m_liveSunElevDeg = 0.0f;
     float    m_liveSunForward = 0.0f;
     float    m_liveRainLevel = 0.0f;
+    float    m_liveWetDeposit = 0.0f; // V24.0 Dual-state accumulated road wetness (slow drying curve ~45s after rain!)
+    float    m_liveDaylight = 1.0f;   // V24.0 Smooth 0=night .. 1=day factor for independent NightExp!
+    uint64_t m_lastWetTickMs = 0;
     float    m_liveCabinRatio = 0.0f;
+    float    m_liveSunFraction = 1.0f;
     int      m_lastLoggedMode = -1;
 
     RT m_halfHDR[3];       // [0]=1/2, [1]=1/4, [2]=1/8 prefiltered normalized Linear HDR radiance pyramid
@@ -327,6 +410,11 @@ private:
     Vol3D m_ue5AerialVolume;  // 32x32x32 3D frustum-aligned aerial perspective volume LUT
     RT    m_bentNormalRaw;    // 1/2 raw XeGTAO 3D bent normal + finite-thickness AO
     RT    m_bentNormal;       // 1/2 edge-stopping bilateral denoised bent normal + AO
+
+    // V24.0 Real-Time Split-Sum PBR IBL (128x128 GGX BRDF LUT + 64x64x6 5-mip Specular + 16x16x6 Irradiance)
+    RT     m_pbrBrdfLUT;
+    CubeRT m_pbrPrefilterCube;
+    CubeRT m_pbrIrradianceCube;
 };
 
 } // namespace ol

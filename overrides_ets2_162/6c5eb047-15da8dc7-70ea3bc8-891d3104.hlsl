@@ -14,6 +14,10 @@ cbuffer OLStage2 : register(b13) {
     float4 ol_p2; // x=exposure, y=bloomScale, z=highlightShoulder, w=contrast
     float4 ol_p3; // x=saturation, y=temperature, z=tint, w=foliageNatural
     float4 ol_p4; // x=fogClear, y=sunScatter, z=stage3Active, w=splitPos (0=off)
+    float4 ol_p5;
+    float4 ol_p6;
+    float4 ol_p7;
+    float4 ol_p8; // V24.0: x=liveSunFraction, y=validFlag(1.0), z=s2MirrorBalance, w=s2NightExposure
 };
 
 Texture2D<float4> g_lightDiff  : register(t10);
@@ -40,16 +44,16 @@ float3 MultiBounceAO(float ao, float3 albedo) {
 
 float4 main(PSIn i) : SV_Target {
     bool  hasOL       = (ol_p0.x > 0.01);
-    float pSunKey     = hasOL ? ol_p0.x : 2.25;
-    float pAmbFill    = hasOL ? ol_p0.y : 0.62;
-    float pSkyIBL     = hasOL ? ol_p0.z : 0.92;
+    float pSunKey     = hasOL ? ol_p0.x : 1.42;
+    float pAmbFill    = hasOL ? ol_p0.y : 0.52;
+    float pSkyIBL     = hasOL ? ol_p0.z : 0.85;
     float pAlbedoExp  = hasOL ? ol_p0.w : 1.08;
-    float pContactAO  = hasOL ? ol_p1.x : 1.15;
-    float pFoliageNat = hasOL ? ol_p3.w : 0.72;
+    float pContactAO  = hasOL ? ol_p1.x : 1.18;
+    float pFoliageNat = hasOL ? ol_p3.w : 0.65;
     float s3Active    = hasOL ? ol_p4.z : 0.0;
     float pSplitPos   = hasOL ? ol_p4.w : 0.0;
-    // V21.0 Mirror/CMS viewport detection (Stage-3 skips mirrors <= 1024px -> calibrate Stage-2 directly for visual parity!)
-    bool  isMirror    = (cb0[1].x <= 1024.0 || cb0[1].y <= 1024.0);
+    // V22.5 Fix: Use && (not ||!) so 1440p 67% DLSS (1706x960) & 1080p 75% (1440x810) are NEVER misclassified as mirrors!
+    bool  isMirror    = (cb0[1].x <= 1024.0 && cb0[1].y <= 1024.0);
 
     int2 px = int2(((1.0 / cb0[1].zw) * cb0[1].xy) * i.uv0.xy);
 
@@ -77,9 +81,9 @@ float4 main(PSIn i) : SV_Target {
     emissive.g = float((rgbe >> 5) & 0x3Fu) * expMul * 0.015873016;
     emissive.b = float((rgbe >> 11) & 0x1Fu) * expMul * 0.032258064;
 
-    // Live Split-Screen Left Side = 100% Exact Vanilla ETS2 Compose (skip mirrors where width < 1024!)
+    // Live Split-Screen Left Side = 100% Exact Vanilla ETS2 Compose (skip <=1024x1024 mirrors!)
     float normX = i.uv0.x / max(cb0[1].z, 1e-5);
-    if (pSplitPos > 0.01 && cb0[1].x >= 1024.0 && normX < pSplitPos) {
+    if (pSplitPos > 0.01 && !isMirror && normX < pSplitPos) {
         float3 vanillaCol = (cb0[2].xyz * bakedAO + directDiff) * rawAlbedo + directSpec * specColor + emissive * emOcc;
         return float4(max(vanillaCol, 0.0), 1.0);
     }
@@ -93,19 +97,23 @@ float4 main(PSIn i) : SV_Target {
     float  noRgbe      = (packed.x == 0u && (packed.y & 0x1Fu) == 0u) ? 1.0 : 0.0;
     float  leafMask    = saturate((albedo.g - albedo.b) * 2.5) * smoothstep(0.0, 0.14, albedo.g - albedo.r * 0.72)
                        * (1.0 - smoothstep(0.14, 0.28, albedoLum)) * dayFactor;
-    float3 earthyLeaf  = lerp(albedoLum.xxx, albedo, 0.70) * float3(0.84, 0.90, 0.74);
+    float3 earthyLeaf  = lerp(albedoLum.xxx, albedo, 0.78) * float3(0.80, 0.92, 0.85);
     albedo = lerp(albedo, earthyLeaf, leafMask * saturate(pFoliageNat) * noRgbe);
 
-    // V17 True Neutral 6000K Daylight Key-to-Fill (ZERO fake warm-yellow filter; clean crisp outdoor sunlight!)
+    // V25.4 Crisp European Photographic Key-to-Fill, Early Dawn Sunrise Lift & Clean Neutral-Cool Architectural Shadows!
+    float  sunFrac       = (hasOL && ol_p8.y > 0.5) ? saturate(ol_p8.x) : 1.0;
+    float  mirrorBal     = (hasOL && ol_p8.y > 0.5) ? clamp(ol_p8.z, 0.70, 1.30) : 0.96;
+    float  dawnSunOpen   = smoothstep(0.020, 0.105, ambLum) * sunFrac;
+    float  sunKeyMix     = max(dayFactor, dawnSunOpen * 0.88);
+    float  dawnGold      = dawnSunOpen * (1.0 - smoothstep(0.14, 0.24, ambLum));
+    float3 sunKeyTint    = lerp(float3(1.0, 1.0, 1.0), lerp(float3(1.025, 1.010, 0.980), float3(1.08, 1.02, 0.93), dawnGold), sunKeyMix * sunFrac);
+    float3 directDiffPBR = directDiff * lerp(lerp(1.0, pSunKey, 0.35), pSunKey * lerp(1.0, 1.14, dawnGold), sunKeyMix) * sunKeyTint;
+    float3 directSpecPBR = directSpec * lerp(1.16, 1.18 + pSunKey * 0.34, sunKeyMix);
 
-    float3 sunKeyTint    = lerp(float3(1.0, 1.0, 1.0), float3(1.01, 1.005, 0.985), dayFactor);
-    float3 directDiffPBR = directDiff * lerp(lerp(1.0, pSunKey, 0.35), pSunKey * 1.08, dayFactor) * sunKeyTint;
-    float3 directSpecPBR = directSpec * lerp(1.20, 1.24 + pSunKey * 0.38, dayFactor);
-
-    // Clean airy neutral-cool sky shadow fill + live s2ContactAO chassis grounding + V21.0 Mirror Parity!
-    float  mirrorFillMul    = (isMirror && s3Active > 0.5) ? lerp(1.0, 0.88, dayFactor) : 1.0;
-    float  ambientFillScale = lerp(min(0.95, pAmbFill + 0.28), pAmbFill, dayFactor) * mirrorFillMul;
-    float3 skyShadowTint    = lerp(float3(1.0, 1.0, 1.0), float3(0.88, 0.97, 1.16), dayFactor * saturate(pSkyIBL));
+    float  effDayFill       = lerp(0.94, pAmbFill, sunFrac);
+    float  mirrorFillMul    = (isMirror && s3Active > 0.5) ? lerp(1.0, mirrorBal, dayFactor) : 1.0;
+    float  ambientFillScale = lerp(min(0.96, effDayFill + 0.18), effDayFill, dayFactor) * mirrorFillMul;
+    float3 skyShadowTint    = lerp(float3(1.0, 1.0, 1.0), float3(0.94, 0.98, 1.06), dayFactor * saturate(pSkyIBL) * sunFrac);
     float3 skyAmbient       = vanillaAmb * ambientFillScale * skyShadowTint;
     float  mirrorAOExp      = (isMirror && s3Active > 0.5) ? clamp(pContactAO * 1.18, 0.20, 2.00) : clamp(pContactAO, 0.20, 2.00);
     float  shapedBakedAO    = pow(saturate(bakedAO), mirrorAOExp);
@@ -115,7 +123,7 @@ float4 main(PSIn i) : SV_Target {
                       + specColor * directSpecPBR
                       + emissive * emOcc;
     if (isMirror && s3Active > 0.5) {
-        finalColor *= lerp(1.0, 0.93, dayFactor);
+        finalColor *= lerp(1.0, clamp(mirrorBal * 0.97, 0.70, 1.30), dayFactor);
     }
 
     return float4(max(finalColor, 0.0), 1.0);

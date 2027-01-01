@@ -46,7 +46,7 @@ PSOut main(PSIn i) {
     float2 nmXY = t14.Sample(s1, i.uvNB.xy).xy * 2.007812 - 1.007812;
     float  nmZ  = sqrt(max(1.0 - dot(nmXY, nmXY), 0.0));
     float  nmAO = min(nmZ * 0.399902 + 0.600098, 1.0);
-    float3 N    = normalize(i.normV * nmZ + i.tanV * nmXY.x + i.bitanV * nmXY.y);
+    float3 N    = normalize(i.normV * nmZ + i.tanV * nmXY.x + i.bitanV * nmXY.y + 1e-6);
 
     float3 dNdx    = ddx(N);
     float3 dNdy    = ddy(N);
@@ -62,7 +62,7 @@ PSOut main(PSIn i) {
     float  dist              = 1.0 / invLen;
     float  interiorGlassMask = 1.0 - smoothstep(1.6, 2.8, dist);
 
-    float3 H         = normalize(-i.viewP * invLenSafe - cb0[1].xyz);
+    float3 H         = normalize(-i.viewP * invLenSafe - cb0[1].xyz + 1e-6);
     float  NdotH     = saturate(dot(N, H));
     float  NdotL     = saturate(dot(N, -cb0[1].xyz));
 

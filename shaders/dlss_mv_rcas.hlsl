@@ -1,27 +1,27 @@
-// OpenETS2Lighting V22.3 — Un-Hijackable 32-Pair Consensus 6-DOF MVP Medoid MV + Pre-Discard Depth Guard + Zero-Overshoot RCAS
+// OpenETS2Lighting V22.5 — Un-Hijackable 3-Tier 6-DOF MVP Consensus + Anti-Car-Shadow Bias + >100% Karis SSAA+TAA + True RCAS
 // Inspired by & compatible with JRDevo's CameraMv clip-space MVP medoid algorithm (PolyForm Noncommercial 1.0.0 — Copyright (c) 2026 JRDevo):
 //   Pass A: CS_DLSS_SolveCameraR (1 workgroup of 64 threads, ~0.025 ms)
-//     Computes R_k = MVP_prev * inverse(MVP_cur) for up to 32 per-VB-deduped evenly-spaced world pairs + 16 cabin pairs,
-//     picks largest tight consensus cluster (Frob < 0.015, tie-broken by Huber-truncated Frobenius medoid -> passing AI trucks
-//     can NEVER hijack R_world!), R_cabin (interior layer), R_ego (<8m own truck mirrors/hood), and InvRow3!
-//   Pass B: CS_DLSS_BuildInputs (~0.10 ms)
-//     Reads pre-discard hardware depth (D32_FLOAT_S8X24_UINT) with NaN/hole neighbor repair + Solve buffer + ETS2 color -> outputs:
+//     - StaticWorld pool (roads/terrain/decals/buildings/leaves) is EXEMPT from nearRejectM=30m and ALWAYS overrides Generic!
+//     - Vehicle pool (truckpaint*/AI cars) is 100% BANNED from R_world and routed exclusively to R_ego with near-zero translation guard!
+//     - Pure-Generic fallback requires nFar >= 2 + temporal R_world_prev continuity bonus -> oncoming AI cars can NEVER hijack R_world!
+//   Pass B: CS_DLSS_BuildInputs (~0.11 ms)
+//     - Pre-discard hardware depth with NaN/hole repair + Solve buffer + ETS2 color + prevColor/prevLinearZ -> outputs:
 //       u0: Exact Hardware Reversed-Z Depth (R32_FLOAT)
 //       u1: Bit-Exact 6-DOF Clip-Space Pixel Motion Vectors (R16G16_FLOAT, cur + mv = prev)
-//       u2: Moving-Vehicle / Disocclusion Reactive Bias Mask (R8_UNORM using exact prevDist = dist * prevClip.w)
-//       u3: Current Linear Distance (R32_FLOAT, saved for next frame's disocclusion detector)
-//       u4: Typed Perceptual sRGB Color Copy (R8G8B8A8_UNORM — 50% less VRAM bandwidth than RGBA16F!)
-//   Pass C: CS_TAA_Resolve (~0.35 ms) — Self-developed 6-DOF TAA / TAAU Super-Resolution
-//   Pass D: VS_DLSS_Fullscreen + PS_DLSS_RCAS_Blit (~0.15 ms) — Fixed-sign AMD FidelityFX RCAS zero-overshoot sharpen blit!
+//       u2: Reactive Bias Mask (R8_UNORM: jitter-compensated 3x3 prevZ + bidirectional sky disocclusion + anti-car-shadow color delta!)
+//       u3: Current Linear Distance (R16_FLOAT)
+//       u4: Typed Perceptual sRGB Color Copy (R8G8B8A8_UNORM, ping-ponged for next frame's shadow delta)
+//   Pass C: CS_TAA_Resolve (~0.25-0.45 ms) — Self-developed 6-DOF TAA / TAAU / >100% Multi-Tap Karis SSAA + Same-Layer Dilation!
+//   Pass D: VS_DLSS_Fullscreen + PS_DLSS_RCAS_Blit (~0.15 ms) — True AMD FidelityFX RCAS (fixed zero-sharpening clamp bug!)
 
 // =============================================================================
 // PASS A: Clip-Space 6-DOF Camera Matrix Consensus + Medoid Solver (R_world / R_cabin / R_ego)
 // =============================================================================
 cbuffer SolveCB : register(b0) {
-    uint4  s_pairs[48];    // [0..31] = world pairs (<=32), [32..47] = cabin pairs (<=16)
-    uint4  s_counts;       // x = worldPairs (<=32), y = cabinPairs (<=16), z = allWorldPairs (<=96), w = holdFlags (bit0=holdWorld, bit1=holdCabin)
-    float4 s_params;       // x = nearRejectM (30.0), y = egoOriginM (8.0), z = 0, w = 0
-    uint4  s_allWorld[96]; // All matched world pairs for R_ego medoid scan
+    uint4  s_pairs[48];    // [0..31] = world pairs (x=prevAddr, y=curAddr, z=flags: bit0=isStaticWorld, w=ic); [32..47] = cabin pairs
+    uint4  s_counts;       // x = worldPairs (<=32), y = cabinPairs (<=16), z = egoPairs (<=32), w = flags (bit0=holdWorld, bit1=holdCabin, bit2=hasPrevWorldR)
+    float4 s_params;       // x = nearRejectM (30.0), y = egoOriginM (8.0), z = egoTransMax (1.5), w = egoFrobMax (1.5)
+    uint4  s_egoPairs[32]; // Vehicle + near-Generic pairs for R_ego medoid scan
 };
 
 ByteAddressBuffer          g_candPrev : register(t0);
@@ -89,7 +89,9 @@ groupshared uint     gsOk[48];
 groupshared uint     gsInliers[48];
 groupshared float    gsCost[48];
 groupshared int      gsBest[2];
-groupshared uint     gsEgoMask[3];
+groupshared float4x4 gsPrevWorldR;
+groupshared uint     gsHasPrevWorldR;
+groupshared uint     gsEgoMask;
 groupshared float4x4 gsEgoR[16];
 groupshared uint     gsEgoElig[16];
 groupshared float    gsEgoCost[16];
@@ -98,6 +100,16 @@ groupshared float    gsEgoDI[16];
 [numthreads(64, 1, 1)]
 void CS_DLSS_SolveCameraR(uint gi : SV_GroupIndex) {
     const float4x4 I4 = float4x4(1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1);
+
+    // Snapshot previous frame's solved R_world for temporal continuity before overwriting g_solveOut[0..3]
+    if (gi == 0u) {
+        bool prevValid = ((s_counts.w & 4u) != 0u) && (g_solveOut[8u].x > 0.5);
+        gsHasPrevWorldR = prevValid ? 1u : 0u;
+        gsPrevWorldR = prevValid
+            ? float4x4(g_solveOut[0u], g_solveOut[1u], g_solveOut[2u], g_solveOut[3u])
+            : I4;
+        gsEgoMask = 0u;
+    }
 
     // 1. Compute R_k = MVP_prev * inverse(MVP_cur) for up to 32 world + 16 cabin pairs
     if (gi < 48u) {
@@ -109,6 +121,7 @@ void CS_DLSS_SolveCameraR(uint gi : SV_GroupIndex) {
         uint fl = 0u;
         if (k < n) {
             uint2 pc = s_pairs[gi].xy;
+            bool  isStaticWorld = (layer == 0u) && ((s_pairs[gi].z & 1u) != 0u);
             float4x4 Mp = LoadMat4(g_candPrev, pc.x);
             float4x4 Mc = LoadMat4(g_candCur,  pc.y);
             float4x4 ic;
@@ -118,29 +131,45 @@ void CS_DLSS_SolveCameraR(uint gi : SV_GroupIndex) {
                 [unroll] for (int a = 0; a < 4; ++a)
                     [unroll] for (int b = 0; b < 4; ++b)
                         s += r[a][b] * r[a][b];
-                if (isfinite(s) && s < 1e30) {
+                // V22.5: Tighten sanity ceiling from 1e30 to 1e6 to reject near-singular exploded matrices!
+                if (isfinite(s) && s > 1e-4 && s < 1e6) {
                     Rk = r;
                     fl = 1u;
                     float w = abs(Mc[3][3]);
                     if (isfinite(w) && w >= nearM) fl |= 2u;
+                    if (isStaticWorld) fl |= 4u;
                 }
             }
         }
         gsR[gi]  = Rk;
         gsOk[gi] = fl;
     }
-    if (gi < 3u) gsEgoMask[gi] = 0u;
     GroupMemoryBarrierWithGroupSync();
 
-    // 2. Consensus Cluster + Huber-Truncated Frobenius Medoid per layer (immune to moving AI traffic!)
+    // 2. V22.5 Shader-Isolated Consensus Cluster + Huber-Truncated Frobenius Medoid per layer!
+    //    - World layer: if >=2 guaranteed StaticWorld draws exist (roads/terrain/decals/buildings/leaves),
+    //      solve STRICTLY within StaticWorld (exempt from nearRejectM=30m!) so NO AI car can EVER hijack R_world!
+    //    - Pure-Generic fallback: require nFar >= 2u (prevents 1 far AI car from overruling <30m static roads!)
+    //      and reward smooth temporal continuity with previous frame's R_world!
     if (gi < 48u) {
         uint layer = (gi < 32u) ? 0u : 1u;
         uint base  = (layer == 0u) ? 0u : 32u;
         uint span  = (layer == 0u) ? 32u : 16u;
-        uint nFar  = 0u;
-        for (uint j = 0u; j < span; ++j)
-            if ((gsOk[base + j] & 2u) != 0u) nFar++;
-        uint eligBit = (nFar > 0u) ? 2u : 1u;
+        uint nStatic = 0u, nFar = 0u;
+        for (uint j = 0u; j < span; ++j) {
+            uint f = gsOk[base + j];
+            if ((f & 4u) != 0u) nStatic++;
+            if ((f & 2u) != 0u) nFar++;
+        }
+        uint eligBit = 1u;
+        if (layer == 0u) {
+            if (nStatic >= 2u)   eligBit = 4u;
+            else if (nFar >= 2u) eligBit = 2u;
+            else                 eligBit = 1u;
+        } else {
+            eligBit = (nFar > 0u) ? 2u : 1u;
+        }
+
         uint  inliers = 0u;
         float inlierCost = 0.0;
         float robustCost = 1e30;
@@ -158,22 +187,38 @@ void CS_DLSS_SolveCameraR(uint gi : SV_GroupIndex) {
                     robustCost += min(fd, 0.25);
                 }
             }
+            // In non-StaticWorld fallback, grant +2 continuity tie-break votes if close to previous frame's R_world
+            if (layer == 0u && eligBit != 4u && gsHasPrevWorldR != 0u) {
+                float dPrev = FrobDist(Ri, gsPrevWorldR);
+                if (dPrev < 0.14) {
+                    inliers += 2u;
+                }
+            }
         }
         gsInliers[gi] = inliers;
         gsCost[gi]    = (inliers > 0u) ? (inlierCost + robustCost * 0.01) : robustCost;
     }
     GroupMemoryBarrierWithGroupSync();
 
-    // 3. Pick consensus-cluster winner per layer (world=0, cabin=1); honor holdFlags on transient 1-frame miss!
+    // 3. Pick consensus-cluster winner per layer (world=0, cabin=1); honor holdFlags on transient miss!
     if (gi < 2u) {
         uint base = (gi == 0u) ? 0u : 32u;
         uint span = (gi == 0u) ? 32u : 16u;
-        uint nValid = 0u, nFar = 0u;
+        uint nValid = 0u, nFar = 0u, nStatic = 0u;
         for (uint j = 0u; j < span; ++j) {
-            if ((gsOk[base + j] & 1u) != 0u) nValid++;
-            if ((gsOk[base + j] & 2u) != 0u) nFar++;
+            uint f = gsOk[base + j];
+            if ((f & 1u) != 0u) nValid++;
+            if ((f & 2u) != 0u) nFar++;
+            if ((f & 4u) != 0u) nStatic++;
         }
-        uint eligBit = (nFar > 0u) ? 2u : 1u;
+        uint eligBit = 1u;
+        if (gi == 0u) {
+            if (nStatic >= 2u)   eligBit = 4u;
+            else if (nFar >= 2u) eligBit = 2u;
+            else                 eligBit = 1u;
+        } else {
+            eligBit = (nFar > 0u) ? 2u : 1u;
+        }
         int   best = -1;
         uint  bestInliers = 0u;
         float bestCost = 1e30;
@@ -196,77 +241,58 @@ void CS_DLSS_SolveCameraR(uint gi : SV_GroupIndex) {
                 g_solveOut[gi * 4u + r] = outM[r];
             }
             g_solveOut[8u + gi]  = float4((best >= 0) ? 1.0 : 0.0, (float)nValid, (float)nFar, (best >= 0) ? bestCost : 0.0);
-            g_solveOut[10u + gi] = float4((float)bestInliers, 0.0, 0.0, 0.0);
+            g_solveOut[10u + gi] = float4((float)bestInliers, (float)nStatic, 0.0, 0.0);
         }
         gsBest[gi] = best;
     }
     GroupMemoryBarrierWithGroupSync();
 
-    // 4. Ego medoid scan for player's own truck exterior (< egoOriginM in world layer, up to 96 world pairs!)
+    // 4. Ego medoid scan for player's own truck exterior (< egoOriginM in Vehicle / near-Generic pool, up to 32 pairs!)
     const int   best0    = gsBest[0];
-    const uint  nAll     = min(s_counts.z, 96u);
+    const uint  nEgoIn   = min(s_counts.z, 32u);
     const float egoM     = s_params.y;
+    const float egoTMax  = max(s_params.z, 0.25);
+    const float egoFMax  = max(s_params.w, 0.25);
     const bool  holdW    = ((s_counts.w & 1u) != 0u);
     const bool  scanEgo  = (!holdW && best0 >= 0 && egoM > 0.0);
 
-    bool     validEgo0 = false, validEgo1 = false;
-    float4x4 rEgo0 = I4, rEgo1 = I4;
-    if (scanEgo && gi < nAll) {
-        uint2 pa = s_allWorld[gi].xy;
+    bool     validEgo = false;
+    float4x4 rEgo = I4;
+    if (scanEgo && gi < nEgoIn) {
+        uint2 pa = s_egoPairs[gi].xy;
         float wq = abs(asfloat(g_candCur.Load(pa.y + 60u)));
         if (isfinite(wq) && wq < egoM) {
             float4x4 Mp = LoadMat4(g_candPrev, pa.x);
             float4x4 Mc = LoadMat4(g_candCur,  pa.y);
             float4x4 ic;
             if (!IsNotMvp(Mc) && !IsNotMvp(Mp) && InvMat4(Mc, ic)) {
-                rEgo0 = mul(Mp, ic);
+                rEgo = mul(Mp, ic);
                 float s = 0.0;
                 [unroll] for (int a = 0; a < 4; ++a)
                     [unroll] for (int b = 0; b < 4; ++b)
-                        s += rEgo0[a][b] * rEgo0[a][b];
-                validEgo0 = isfinite(s) && s < 1e30;
+                        s += rEgo[a][b] * rEgo[a][b];
+                // V22.5 Own-Truck Near-Zero Camera-Relative Translation Guard:
+                // Column 2 of clip-space R = (fx*t.x/n, fy*t.y/n, 1, t.z/n). Own truck stays rigidly near camera
+                // (tiny cab suspension <1.5), whereas passing AI car at <8m has huge clip-space translation (>=3.0)!
+                float col2Trans = length(float3(rEgo[0][2], rEgo[1][2], rEgo[3][2]));
+                float distI4    = FrobDist(rEgo, I4);
+                validEgo = isfinite(s) && s > 1e-4 && s < 1e6 && (col2Trans < egoTMax) && (distI4 < egoFMax);
             }
         }
     }
-    if (scanEgo && gi < 32u && (gi + 64u) < nAll) {
-        uint2 pa = s_allWorld[gi + 64u].xy;
-        float wq = abs(asfloat(g_candCur.Load(pa.y + 60u)));
-        if (isfinite(wq) && wq < egoM) {
-            float4x4 Mp = LoadMat4(g_candPrev, pa.x);
-            float4x4 Mc = LoadMat4(g_candCur,  pa.y);
-            float4x4 ic;
-            if (!IsNotMvp(Mc) && !IsNotMvp(Mp) && InvMat4(Mc, ic)) {
-                rEgo1 = mul(Mp, ic);
-                float s = 0.0;
-                [unroll] for (int a = 0; a < 4; ++a)
-                    [unroll] for (int b = 0; b < 4; ++b)
-                        s += rEgo1[a][b] * rEgo1[a][b];
-                validEgo1 = isfinite(s) && s < 1e30;
-            }
-        }
-    }
-    if (validEgo0) {
-        InterlockedOr(gsEgoMask[gi >> 5u], 1u << (gi & 31u));
-    }
-    if (validEgo1) {
-        InterlockedOr(gsEgoMask[2], 1u << gi);
+    if (validEgo && gi < 32u) {
+        InterlockedOr(gsEgoMask, 1u << gi);
     }
     GroupMemoryBarrierWithGroupSync();
 
-    if (validEgo0) {
-        uint lowMask = (gi < 32u) ? ((1u << gi) - 1u) : 0xFFFFFFFFu;
-        uint hiMask  = (gi < 32u) ? 0u : ((1u << (gi - 32u)) - 1u);
-        uint slot = countbits(gsEgoMask[0] & lowMask) + countbits(gsEgoMask[1] & hiMask);
-        if (slot < 16u) gsEgoR[slot] = rEgo0;
-    }
-    if (validEgo1) {
-        uint m2 = (1u << gi) - 1u;
-        uint slot = countbits(gsEgoMask[0]) + countbits(gsEgoMask[1]) + countbits(gsEgoMask[2] & m2);
-        if (slot < 16u) gsEgoR[slot] = rEgo1;
+    if (validEgo && gi < 32u) {
+        uint lowMask = (gi == 0u) ? 0u : ((1u << gi) - 1u);
+        uint slot = countbits(gsEgoMask & lowMask);
+        if (slot < 16u) gsEgoR[slot] = rEgo;
     }
     GroupMemoryBarrierWithGroupSync();
 
-    uint nEgo = min(countbits(gsEgoMask[0]) + countbits(gsEgoMask[1]) + countbits(gsEgoMask[2]), 16u);
+    uint nEgo = min(countbits(gsEgoMask), 16u);
 
     // 5. Reject static near objects (within Frob 0.004 of R_world) + extract InvRow3 of chosen world medoid
     if (gi < 16u) {
@@ -329,14 +355,112 @@ void CS_DLSS_SolveCameraR(uint gi : SV_GroupIndex) {
 }
 
 // =============================================================================
-// PASS B: Single-Dispatch Half-Bandwidth NGX Input Builder (Depth + Clip-Space 6-DOF MV + Bias + Color)
+// PASS A2 (V23.0): GPU Per-Object 3D Motion Vector Solver (Zero VS Overrides!)
+// Solves exact R_obj[id] = MVP_prev * inverse(MVP_cur) for up to 255 dynamic vehicle/chassis draws.
+// Handles duplicate meshes (identical AI sedans / 4 wheels) by matching each candidate's prev origin
+// against R_world-predicted clip position -> uniquely pairs every car & spinning wheel on GPU (~0.015 ms)!
+// =============================================================================
+StructuredBuffer<uint4>    g_dynMatch    : register(t12); // 256 * 3 uint4s: [0]=(curValid,candCnt,p0,p1), [1]=(p2..p5), [2]=(p6,p7,0,0)
+StructuredBuffer<float4>   g_dynWorldR   : register(t13); // 18 float4s from Pass A (R_world in [0..3], valid in [8].x)
+RWStructuredBuffer<float4> g_dynSolveOut : register(u6);  // 256 * 5 float4s: [id*5+0..3]=R_obj, [id*5+4]=(valid,dW,dNdc,bestP)
+
+[numthreads(64, 1, 1)]
+void CS_DLSS_SolveDynamicR(uint3 dtid : SV_DispatchThreadID) {
+    uint id = dtid.x;
+    if (id >= 256u) return;
+
+    const float4x4 I4 = float4x4(1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1);
+    uint outBase = id * 5u;
+
+    uint4 m0 = g_dynMatch[id * 3u + 0u];
+    uint4 m1 = g_dynMatch[id * 3u + 1u];
+    uint4 m2 = g_dynMatch[id * 3u + 2u];
+    uint  curValid = m0.x;
+    uint  candCnt  = min(m0.y, 8u);
+    bool  worldOk  = (g_dynWorldR[8u].x > 0.5);
+
+    if (id == 0u || curValid == 0u || candCnt == 0u || !worldOk) {
+        [unroll] for (uint r = 0u; r < 4u; ++r) g_dynSolveOut[outBase + r] = I4[r];
+        g_dynSolveOut[outBase + 4u] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    float4x4 Rw = float4x4(g_dynWorldR[0u], g_dynWorldR[1u], g_dynWorldR[2u], g_dynWorldR[3u]);
+    float4x4 Mc = LoadMat4(g_candCur, id * 64u);
+    float4x4 ic;
+    if (IsNotMvp(Mc) || !InvMat4(Mc, ic)) {
+        [unroll] for (uint r = 0u; r < 4u; ++r) g_dynSolveOut[outBase + r] = I4[r];
+        g_dynSolveOut[outBase + 4u] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    // Local origin (0,0,0,1) in current clip-space -> predicted previous clip-space if object were static
+    float4 origCur  = float4(Mc[0][3], Mc[1][3], Mc[2][3], Mc[3][3]);
+    float4 predPrev = mul(Rw, origCur);
+    float  maxDW    = max(6.5, 0.14 * abs(origCur.w));
+
+    uint cands[8] = { m0.z, m0.w, m1.x, m1.y, m1.z, m1.w, m2.x, m2.y };
+    int      bestIdx  = -1;
+    float    bestErr  = 1e30;
+    float    bestDW   = 0.0;
+    float    bestDNdc = 0.0;
+    float4x4 bestR    = I4;
+
+    for (uint c = 0u; c < candCnt; ++c) {
+        uint pid = cands[c];
+        if (pid == 0u || pid >= 256u) continue;
+        float4x4 Mp = LoadMat4(g_candPrev, pid * 64u);
+        if (IsNotMvp(Mp)) continue;
+
+        float4 origPrev = float4(Mp[0][3], Mp[1][3], Mp[2][3], Mp[3][3]);
+        float  dW = abs(predPrev.w - origPrev.w);
+        if (!isfinite(dW) || dW > maxDW) continue;
+
+        float dNdc = 0.0;
+        if (predPrev.w > 0.25 && origPrev.w > 0.25) {
+            float2 pN = predPrev.xy / predPrev.w;
+            float2 oN = origPrev.xy / origPrev.w;
+            dNdc = length(pN - oN);
+            if (!isfinite(dNdc) || dNdc > 0.45) continue;
+        }
+
+        float4x4 rCand = mul(Mp, ic);
+        float s = 0.0;
+        [unroll] for (int a = 0; a < 4; ++a)
+            [unroll] for (int b = 0; b < 4; ++b)
+                s += rCand[a][b] * rCand[a][b];
+        if (!isfinite(s) || s <= 1e-4 || s >= 1e6) continue;
+
+        float err = dNdc * 12.0 + dW;
+        if (err < bestErr) {
+            bestErr  = err;
+            bestDW   = dW;
+            bestDNdc = dNdc;
+            bestIdx  = (int)pid;
+            bestR    = rCand;
+        }
+    }
+
+    if (bestIdx >= 0) {
+        [unroll] for (uint r = 0u; r < 4u; ++r) g_dynSolveOut[outBase + r] = bestR[r];
+        g_dynSolveOut[outBase + 4u] = float4(1.0, bestDW, bestDNdc, (float)bestIdx);
+    } else {
+        [unroll] for (uint r = 0u; r < 4u; ++r) g_dynSolveOut[outBase + r] = I4[r];
+        g_dynSolveOut[outBase + 4u] = float4(0.0, 0.0, 0.0, 0.0);
+    }
+}
+
+// =============================================================================
+// PASS B: Single-Dispatch Half-Bandwidth NGX/TAA Input Builder
 // =============================================================================
 cbuffer DlssCB : register(b0) {
     float4 d_renderSize; // xy = render W,H; zw = 1/renderW, 1/renderH
     float4 d_outSize;    // xy = output W,H; zw = 1/outW, 1/outH
     float4 d_params;     // x = hasValidSolve (0/1), y = biasStrength (0..1), z = rcasSharpness (0..1), w = outIsSRGB (0/1)
-    float4 d_jitter;     // xy = curJitterPx, z = srcIsSRGB (0/1), w = egoPixelM (3.0)
-    float4 d_taaParams;  // x = taaStability (0.50..0.95), y = hasTaaHist (0/1), z = isUpscaling (0/1), w = reserved
+    float4 d_jitter;     // xy = curJitterPx, z = srcIsSRGB (0/1), w = egoPixelM (2.0)
+    float4 d_taaParams;  // x = taaStability (0.50..0.95), y = hasTaaHist (0/1), z = scaleMode (0=native,1=upscale,2=supersample), w = hasPrevColor (0/1)
+    float4 d_prevJitter; // xy = prevJitterPx, zw = reserved
+    float4 d_scaleInfo;  // xy = render/out (scaleX, scaleY), zw = out/render (invScaleX, invScaleY)
 };
 
 SamplerState g_linClamp : register(s0);
@@ -346,12 +470,15 @@ Texture2D<float>         g_hwDepth     : register(t0); // Exact hardware depth (
 StructuredBuffer<float4> g_solve       : register(t1); // 18 float4s from CS_DLSS_SolveCameraR
 Texture2D<float4>        g_curColor    : register(t2); // ETS2 tonemapped scene color
 Texture2D<float>         g_prevLinearZ : register(t3); // Previous frame metric distance
+Texture2D<float4>        g_prevColor   : register(t9);  // Previous frame perceptual sRGB color (anti-car-shadow delta!)
+Texture2D<float2>        g_objIdTex    : register(t10); // V23.0 5th G-Buffer RTV o4: (objId, svPos.z) for dynamic vehicles/chassis
+StructuredBuffer<float4> g_dynSolve    : register(t11); // V23.0 Solved per-object R_obj[id] (256 * 5 float4s)
 
 RWTexture2D<float>        g_outDepth      : register(u0); // R32_FLOAT
 RWTexture2D<float2>       g_outMV         : register(u1); // R16G16_FLOAT
 RWTexture2D<float>        g_outBiasMask   : register(u2); // R8_UNORM
-RWTexture2D<float>        g_outCurLinearZ : register(u3); // R32_FLOAT
-RWTexture2D<unorm float4> g_outColorIn    : register(u4); // R8G8B8A8_UNORM (50% less VRAM bandwidth!)
+RWTexture2D<float>        g_outCurLinearZ : register(u3); // R16_FLOAT
+RWTexture2D<unorm float4> g_outColorIn    : register(u4); // R8G8B8A8_UNORM
 
 float3 SafeF3(float3 v, float3 fb) {
     uint3 e = asuint(v) & 0x7F800000u;
@@ -372,30 +499,35 @@ float3 SRGBToLinearFast(float3 c) {
     return (c <= 0.04045) ? lo : hi;
 }
 
+float LumaSRGB(float3 c) {
+    return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
 [numthreads(8, 8, 1)]
 void CS_DLSS_BuildInputs(uint3 dtid : SV_DispatchThreadID) {
     uint2 dims = uint2(d_renderSize.xy);
     if (dtid.x >= dims.x || dtid.y >= dims.y) return;
 
-    int2   px = int2(dtid.xy);
-    float2 uv = (float2(dtid.xy) + 0.5) * d_renderSize.zw;
+    int2   px    = int2(dtid.xy);
+    int2   maxPx = int2(dims) - 1;
+    float2 uv    = (float2(dtid.xy) + 0.5) * d_renderSize.zw;
 
-    // 1. Copy typed perceptual sRGB color into R8G8B8A8_UNORM for NGX (hdr=false)
+    // 1. Copy typed perceptual sRGB color into R8G8B8A8_UNORM
     float4 col = g_curColor.Load(int3(px, 0));
     col.rgb = SafeF3(max(col.rgb, 0.0), 0.0);
     if (d_jitter.z > 0.5) {
         col.rgb = LinearToSRGBFast(col.rgb);
     }
-    g_outColorIn[dtid.xy] = float4(saturate(col.rgb), 1.0);
+    float3 curSrgb = saturate(col.rgb);
+    g_outColorIn[dtid.xy] = float4(curSrgb, 1.0);
 
-    // 2. Pre-discard hardware reversed-Z depth with NaN/Inf/negative hole guard -> NEVER creates 0.0 sky stars on cabin!
+    // 2. Pre-discard hardware reversed-Z depth with NaN/Inf/negative hole guard
     float rawD = g_hwDepth.Load(int3(px, 0));
     bool  rawOk = (((asuint(rawD) & 0x7F800000u) != 0x7F800000u) && rawD >= 0.0 && rawD <= 1.0001);
     float d = 0.0;
     if (rawOk) {
         d = saturate(rawD);
     } else {
-        int2 maxPx = int2(dims) - 1;
         float sumD = 0.0;
         float cntD = 0.0;
         float d0 = g_hwDepth.Load(int3(clamp(px + int2(-1,  0), int2(0, 0), maxPx), 0));
@@ -418,7 +550,7 @@ void CS_DLSS_BuildInputs(uint3 dtid : SV_DispatchThreadID) {
 
     float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
 
-    // Exact metric view distance via InvRow3 (g_solve[16]); cabin stores negative encoded depth -(1 + z) in R16_FLOAT!
+    // Exact metric view distance via InvRow3 (g_solve[16]); cabin stores -(1 + z) in R16_FLOAT!
     float dist = isSky ? 60000.0 : (isCabin ? -(1.0 + z) : 500.0);
     if (!isSky && !isCabin) {
         float4 ir = g_solve[16];
@@ -432,13 +564,15 @@ void CS_DLSS_BuildInputs(uint3 dtid : SV_DispatchThreadID) {
     }
     g_outCurLinearZ[dtid.xy] = dist;
 
-    // 3. Bit-exact clip-space 6-DOF reprojection (cur -> prev) — also verify GPU solve actually succeeded!
+    // 3. Bit-exact clip-space 6-DOF reprojection (cur -> prev)
+    float biasStr = saturate(d_params.y);
     bool worldSolveOk = (g_solve[8].x > 0.5);
     bool cabinSolveOk = (g_solve[9].x > 0.5);
     bool layerSolveOk = isCabin ? cabinSolveOk : worldSolveOk;
     if (d_params.x < 0.5 || !layerSolveOk) {
         g_outMV[dtid.xy]       = float2(0.0, 0.0);
-        g_outBiasMask[dtid.xy] = 0.0;
+        // V22.5 Fix: Never write bias=0 when solve fails (prevents smearing stale history over failed frames!)
+        g_outBiasMask[dtid.xy] = biasStr;
         return;
     }
 
@@ -446,10 +580,37 @@ void CS_DLSS_BuildInputs(uint3 dtid : SV_DispatchThreadID) {
     if (isCabin) {
         base = 4u; // R_cabin
     } else if (!isSky && d_jitter.w > 0.0 && dist < d_jitter.w && g_solve[17].x > 0.5) {
-        base = 12u; // R_ego (own truck hood / mirrors / A-pillar moving with camera)
+        base = 12u; // R_ego (own truck hood / mirrors / A-pillar <2.0m)
     }
 
     float4x4 R = float4x4(g_solve[base + 0u], g_solve[base + 1u], g_solve[base + 2u], g_solve[base + 3u]);
+
+    // V23.0 Bit-Exact Per-Object 3D Motion Vector Override for Dynamic AI Vehicles, Trailers, Wheels & Chassis!
+    // Hardware-depth occlusion guard abs(objZ - d) < 1e-5 guarantees foreground static buildings NEVER inherit background car MV!
+    bool usedObjMv = false;
+    if (!isCabin && !isSky && d_prevJitter.z > 0.5) {
+        float2 objSample = g_objIdTex.Load(int3(px, 0));
+        uint   objId     = (uint)round(objSample.x);
+        float  objZ      = objSample.y;
+        if (objId >= 1u && objId <= 255u && abs(objZ - d) < 1e-5) {
+            uint ob = objId * 5u;
+            if (g_dynSolve[ob + 4u].x > 0.5) {
+                float4x4 Robj = float4x4(g_dynSolve[ob + 0u], g_dynSolve[ob + 1u], g_dynSolve[ob + 2u], g_dynSolve[ob + 3u]);
+                float4 testClip = mul(Robj, float4(ndc, z, 1.0));
+                if (testClip.w > 1e-6) {
+                    float2 testNdc = testClip.xy / testClip.w;
+                    float2 testUV  = float2(testNdc.x * 0.5 + 0.5, 0.5 - testNdc.y * 0.5);
+                    float2 testMv  = (testUV - uv) * d_renderSize.xy;
+                    float  maxSane = max(d_renderSize.x, d_renderSize.y) * 0.45;
+                    if (all(isfinite(testMv)) && length(testMv) <= maxSane) {
+                        R = Robj;
+                        usedObjMv = true;
+                    }
+                }
+            }
+        }
+    }
+
     float4 prevClip = mul(R, float4(ndc, z, 1.0));
 
     float2 mv = float2(0.0, 0.0);
@@ -468,34 +629,108 @@ void CS_DLSS_BuildInputs(uint3 dtid : SV_DispatchThreadID) {
     }
     g_outMV[dtid.xy] = mv;
 
-    // 4. Moving-vehicle & cabin-wiper/steering-wheel reactive bias mask!
+    // 4. V24.0 Distance-Gated Reactive Bias Mask (Moving Vehicles <118m + Calm Distant Horizon >65m -> ZERO Far Shimmer!)
     float bias = 0.0;
-    float biasStr = saturate(d_params.y);
-    if (!isCabin && !isSky && validProj && biasStr > 0.005 && dist < 350.0) {
-        if (all(prevUV >= 0.001) && all(prevUV <= 0.999)) {
-            float prevDist = g_prevLinearZ.SampleLevel(g_ptClamp, prevUV, 0);
-            float expDist  = dist * prevClip.w;
-            if (prevDist > 0.0 && prevDist < 4000.0 && expDist > 0.1 && expDist < 4000.0) {
-                float zDiff = abs(prevDist - expDist);
-                float zTol  = max(0.45, expDist * 0.085);
-                bias = smoothstep(zTol, zTol * 2.5, zDiff) * biasStr;
-            } else if (prevDist < -0.5) {
-                // Newly disoccluded exterior behind cabin pillar / mirror / wiper!
-                bias = biasStr * 0.75;
-            }
-        } else {
-            bias = biasStr * 0.60;
-        }
-    } else if (isCabin && validProj && biasStr > 0.005) {
-        // Gentle cabin disocclusion guard (windshield wipers & rotating steering wheel, zero static dashboard shimmer!)
-        if (all(prevUV >= 0.001) && all(prevUV <= 0.999)) {
-            float prevDist = g_prevLinearZ.SampleLevel(g_ptClamp, prevUV, 0);
-            if (prevDist < -0.5) {
-                float prevCabZ = saturate(-prevDist - 1.0);
-                float expCabZ  = saturate(prevClip.z / prevClip.w);
-                bias = smoothstep(0.035, 0.10, abs(prevCabZ - expCabZ)) * biasStr * 0.65;
+    if (!validProj) {
+        bias = biasStr;
+    } else if (biasStr > 0.005) {
+        // Jitter-compensated previous-frame lookup coordinate (cur was shifted by +d_jitter, prev by +d_prevJitter!)
+        float2 prevSampleUV = prevUV + (d_prevJitter.xy - d_jitter.xy) * d_renderSize.zw;
+        bool prevInBounds = all(prevSampleUV >= 0.001) && all(prevSampleUV <= 0.999);
+
+        // V24.0 Far-Horizon Shimmer Fix: sub-pixel jitter on 70..350m distant trees/fences/wires creates huge static depth jumps;
+        // fading depth-disocclusion bias smoothly over 58..118m preserves moving-vehicle anti-ghosting while unlocking rock-solid far AA!
+        float farBiasGate = 1.0 - smoothstep(58.0, 118.0, dist);
+        if (!isCabin && !isSky && farBiasGate > 0.005) {
+            if (prevInBounds) {
+                int2 prevPx = clamp(int2(floor(prevSampleUV * d_renderSize.xy)), int2(0, 0), maxPx);
+                float prevMinD = 1e9;
+                float prevMaxD = -1e9;
+                bool  anyPrevCab = false;
+                bool  anyPrevSky = false;
+                bool  anyPrevGeo = false;
+
+                // 3x3 min/max prevLinearZ eliminates static-slope false positives while catching 0.25m/frame cars!
+                [unroll]
+                for (int oy = -1; oy <= 1; ++oy) {
+                    [unroll]
+                    for (int ox = -1; ox <= 1; ++ox) {
+                        float pd = g_prevLinearZ.Load(int3(clamp(prevPx + int2(ox, oy), int2(0, 0), maxPx), 0));
+                        if (pd < -0.5) {
+                            anyPrevCab = true;
+                        } else if (pd >= 50000.0) {
+                            anyPrevSky = true;
+                        } else if (pd > 0.0 && pd < 4000.0) {
+                            anyPrevGeo = true;
+                            prevMinD = min(prevMinD, pd);
+                            prevMaxD = max(prevMaxD, pd);
+                        }
+                    }
+                }
+
+                float expDist = dist * prevClip.w;
+                float objDamp = usedObjMv ? 0.55 : 1.0;
+                if (anyPrevGeo && expDist > 0.1 && expDist < 4000.0) {
+                    float zErr = max(prevMinD - expDist, expDist - prevMaxD);
+                    zErr = max(zErr, 0.0);
+                    float zTol = max(0.20, expDist * 0.032);
+                    bias = smoothstep(zTol, zTol * 2.2, zErr) * biasStr * farBiasGate * objDamp;
+                } else if (anyPrevSky) {
+                    // Was sky last frame, now foreground pole/car/sign (<118m only -> never shimmers distant tree crowns!)
+                    bias = biasStr * 0.85 * farBiasGate * objDamp;
+                } else if (anyPrevCab) {
+                    // Newly disoccluded exterior behind cabin pillar / mirror / wiper!
+                    bias = biasStr * 0.80 * farBiasGate;
+                }
+
+                // V22.6 Distance-Gated Anti-Car-Shadow Color-Delta Reactive Bias (strictly foreground/midground < 58m!):
+                // Catches near/mid moving AI-car shadows on flat asphalt while keeping 100% DLSS temporal stability on distant wet roads (>58m)!
+                float shadowDistFade = 1.0 - smoothstep(26.0, 58.0, dist);
+                if (d_taaParams.w > 0.5 && shadowDistFade > 0.01 && bias < biasStr * 0.85) {
+                    float3 prevCol = g_prevColor.SampleLevel(g_linClamp, prevSampleUV, 0).rgb;
+                    float  prevLum = LumaSRGB(prevCol);
+                    float  cL      = LumaSRGB(curSrgb);
+                    float  mnL     = cL;
+                    float  mxL     = cL;
+                    [unroll]
+                    for (int sy = -1; sy <= 1; ++sy) {
+                        [unroll]
+                        for (int sx = -1; sx <= 1; ++sx) {
+                            if (sx == 0 && sy == 0) continue;
+                            float3 nc = SafeF3(max(g_curColor.Load(int3(clamp(px + int2(sx, sy), int2(0, 0), maxPx), 0)).rgb, 0.0), curSrgb);
+                            if (d_jitter.z > 0.5) nc = LinearToSRGBFast(nc);
+                            float nl = LumaSRGB(nc);
+                            mnL = min(mnL, nl);
+                            mxL = max(mxL, nl);
+                        }
+                    }
+                    // Only flag when prevLum falls strictly outside current 3x3 luminance range (zero false triggers on static stripes/diagonals!)
+                    float lumErr = max(mnL - prevLum, prevLum - mxL);
+                    float shadowBias = smoothstep(0.085, 0.22, lumErr) * biasStr * 0.85 * shadowDistFade;
+                    bias = max(bias, shadowBias);
+                }
             } else {
-                bias = biasStr * 0.55;
+                bias = biasStr * 0.65 * farBiasGate;
+            }
+        } else if (isSky) {
+            // V24.0 Bidirectional sky disocclusion strictly for near/mid moving foreground (<110m; NEVER jittering 200m treetops!)
+            if (prevInBounds) {
+                float pd = g_prevLinearZ.SampleLevel(g_ptClamp, prevSampleUV, 0);
+                if (pd > 0.0 && pd < 110.0) {
+                    bias = biasStr * 0.82 * (1.0 - smoothstep(55.0, 110.0, pd));
+                }
+            }
+        } else if (isCabin) {
+            // Gentle cabin disocclusion guard (windshield wipers & rotating steering wheel)
+            if (prevInBounds) {
+                float prevDist = g_prevLinearZ.SampleLevel(g_ptClamp, prevSampleUV, 0);
+                if (prevDist < -0.5) {
+                    float prevCabZ = saturate(-prevDist - 1.0);
+                    float expCabZ  = saturate(prevClip.z / prevClip.w);
+                    bias = smoothstep(0.035, 0.10, abs(prevCabZ - expCabZ)) * biasStr * 0.65;
+                } else {
+                    bias = biasStr * 0.60;
+                }
             }
         }
     }
@@ -503,12 +738,12 @@ void CS_DLSS_BuildInputs(uint3 dtid : SV_DispatchThreadID) {
 }
 
 // =============================================================================
-// PASS C-TAA (V22.4): Self-Developed 6-DOF Clip-Space TAA / TAAU Super-Resolution (~0.25 ms, ALL GPUs!)
-//   - Half-Bandwidth R10G10B10A2_UNORM 10-bit Perceptual History (50% less VRAM/BW than RGBA16F!)
-//   - 3x3 Closest-Depth Velocity Dilation (razor-sharp wires, poles, fences & trees!)
-//   - Sharper Native 100% TAA Reconstruction Kernel (kSharp=4.2) + Blackman-Harris TAAU Upscaling (kSharp=2.85)
+// PASS C-TAA (V22.5): Self-Developed 6-DOF TAA / TAAU / >100% Multi-Tap Karis SSAA!
+//   - Half-Bandwidth R10G10B10A2_UNORM 10-bit Perceptual History
+//   - Same-Layer 3x3 Closest-Depth Velocity Dilation (ZERO A-pillar 1px cabin-on-road halo!)
+//   - Per-Axis Reconstruction Kernel (75% 1D horizontal scaling stays razor-sharp vertically!)
+//   - Automatic Multi-Tap Karis SSAA Footprint Integration at 200% / 300% / 400% Supersampling!
 //   - 5-Tap Catmull-Rom Bicubic History Filter + Karis YCoCg Variance Ray-AABB Clipping
-//   - Exact Moving-Vehicle & Wiper Reactive Bias Rejection (m_biasR8 -> zero ghost trails!)
 // =============================================================================
 Texture2D<float4>         g_taaCurColor : register(t4); // R8G8B8A8_UNORM perceptual sRGB at renderW x renderH
 Texture2D<float>          g_taaDepth    : register(t5); // R32_FLOAT hardware reversed-Z at renderW x renderH
@@ -591,15 +826,18 @@ void CS_TAA_Resolve(uint3 dtid : SV_DispatchThreadID) {
     float2 outUV  = (float2(dtid.xy) + 0.5) * d_outSize.zw;
 
     // 1. Sub-pixel jitter-compensated render sample coordinate (rasterized at +jitter -> sample at +jitter!)
-    float2 samplePosR = outUV * d_renderSize.xy + d_jitter.xy;
-    int2   centerR    = clamp(int2(floor(samplePosR)), int2(0, 0), maxR);
+    float2 samplePosR    = outUV * d_renderSize.xy + d_jitter.xy;
+    int2   centerR       = clamp(int2(floor(samplePosR)), int2(0, 0), maxR);
+    float  centerD       = g_taaDepth.Load(int3(centerR, 0));
+    bool   centerIsCabin = (centerD >= 0.90);
+    bool   isSupersample = (d_taaParams.z > 1.5);
+    bool   isUpscale     = (d_taaParams.z > 0.5) && !isSupersample;
 
-    // 2. 3x3 Closest-Depth Velocity Dilation (reversed-Z: max depth = closest foreground wire/fence/car!)
+    // 2. Same-Layer 3x3 Closest-Depth Velocity Dilation (NEVER bleeds cabin mv=0 onto exterior road along A-pillars!)
     int2  bestPxR = centerR;
-    float bestD   = -1.0;
-    float maxBias = 0.0;
+    float bestD   = centerD;
+    float maxBias = g_taaBias.Load(int3(centerR, 0));
 
-    // Simultaneously gather 3x3 Karis-YCoCg neighborhood stats + jitter-aware Blackman-Harris current sample!
     float3 m1 = float3(0.0, 0.0, 0.0);
     float3 m2 = float3(0.0, 0.0, 0.0);
     float3 mnBox = float3(1e5, 1e5, 1e5);
@@ -611,51 +849,103 @@ void CS_TAA_Resolve(uint3 dtid : SV_DispatchThreadID) {
     float  curWeightSum   = 0.0;
     float  centerHitW     = 0.0;
 
-    [unroll]
-    for (int dy = -1; dy <= 1; ++dy) {
-        [unroll]
-        for (int dx = -1; dx <= 1; ++dx) {
-            int2 np = clamp(centerR + int2(dx, dy), int2(0, 0), maxR);
+    if (isSupersample) {
+        // V24.0 Per-Axis Anisotropic Karis SSAA Downsample Integration for 200% (1x2), 300% (1.5x2), 400% (2x2)!
+        // Keeps non-supersampled horizontal axis (scaleX=1.0 at 200%) razor-sharp (k=4.25) while integrating the full 2x vertical footprint!
+        int radX = (d_scaleInfo.x > 1.6) ? 2 : 1;
+        int radY = (d_scaleInfo.y > 1.6) ? 2 : 1;
+        float2 kOutXY = float2((d_scaleInfo.x > 1.25) ? 2.65 : 4.25,
+                               (d_scaleInfo.y > 1.25) ? 2.65 : 4.25);
+        float nStat = 0.0;
+        for (int dy = -radY; dy <= radY; ++dy) {
+            for (int dx = -radX; dx <= radX; ++dx) {
+                int2 np = clamp(centerR + int2(dx, dy), int2(0, 0), maxR);
+                float d = g_taaDepth.Load(int3(np, 0));
+                if (abs(dx) <= 1 && abs(dy) <= 1) {
+                    if (((d >= 0.90) == centerIsCabin) && d > bestD) {
+                        bestD   = d;
+                        bestPxR = np;
+                    }
+                    if (abs(dx) + abs(dy) <= 1) {
+                        maxBias = max(maxBias, g_taaBias.Load(int3(np, 0)));
+                    }
+                }
+                float3 cRGB = SafeF3(max(g_taaCurColor.Load(int3(np, 0)).rgb, 0.0), 0.0);
+                float3 ycc  = RGBToYCoCg(TaaKarisFwd(cRGB));
 
-            float d = g_taaDepth.Load(int3(np, 0));
-            if (d > bestD) {
-                bestD   = d;
-                bestPxR = np;
-            }
-            if (abs(dx) + abs(dy) <= 1) {
-                maxBias = max(maxBias, g_taaBias.Load(int3(np, 0)));
-            }
+                float2 normDiff = ((float2(np) + 0.5) - samplePosR) * d_scaleInfo.zw; // in output pixel units!
+                float  w        = (abs(normDiff.x) < 1.25 && abs(normDiff.y) < 1.25)
+                                ? exp(-(kOutXY.x * normDiff.x * normDiff.x + kOutXY.y * normDiff.y * normDiff.y))
+                                : 0.0;
+                curWeightedYcc += ycc * w;
+                curWeightSum   += w;
 
-            float3 cRGB = SafeF3(max(g_taaCurColor.Load(int3(np, 0)).rgb, 0.0), 0.0);
-            float3 ycc  = RGBToYCoCg(TaaKarisFwd(cRGB));
-
-            m1 += ycc;
-            m2 += ycc * ycc;
-            mnBox = min(mnBox, ycc);
-            mxBox = max(mxBox, ycc);
-            if (abs(dx) + abs(dy) <= 1) {
-                mnCross = min(mnCross, ycc);
-                mxCross = max(mxCross, ycc);
-            }
-
-            float2 diff   = (float2(np) + 0.5) - samplePosR;
-            float  d2     = dot(diff, diff);
-            float  kSharp = (d_taaParams.z > 0.5) ? 2.85 : 4.2;
-            float  w      = exp(-kSharp * d2);
-            curWeightedYcc += ycc * w;
-            curWeightSum   += w;
-            if (dx == 0 && dy == 0) {
-                centerHitW = exp(-2.2 * d2);
+                // Gather variance envelope across the output pixel's full supersampled footprint
+                const bool isCenterTap = (dx == 0 && dy == 0);
+                if (isCenterTap || (abs(normDiff.x) <= 1.05 && abs(normDiff.y) <= 1.05)) {
+                    m1 += ycc;
+                    m2 += ycc * ycc;
+                    nStat += 1.0;
+                    mnBox = min(mnBox, ycc);
+                    mxBox = max(mxBox, ycc);
+                    if (isCenterTap || (abs(normDiff.x) + abs(normDiff.y) <= 1.15)) {
+                        mnCross = min(mnCross, ycc);
+                        mxCross = max(mxCross, ycc);
+                    }
+                }
             }
         }
+        float invN = rcp(max(nStat, 1.0));
+        m1 *= invN;
+        m2 *= invN;
+    } else {
+        // Per-axis sharpness: keeps vertical crisp at 75% 1D scaling (scaleX=0.75, scaleY=1.0)!
+        float2 kSharpXY = float2((d_scaleInfo.x < 0.99) ? 2.85 : 4.2,
+                                 (d_scaleInfo.y < 0.99) ? 2.85 : 4.2);
+        [unroll]
+        for (int dy = -1; dy <= 1; ++dy) {
+            [unroll]
+            for (int dx = -1; dx <= 1; ++dx) {
+                int2 np = clamp(centerR + int2(dx, dy), int2(0, 0), maxR);
+
+                float d = g_taaDepth.Load(int3(np, 0));
+                if (((d >= 0.90) == centerIsCabin) && d > bestD) {
+                    bestD   = d;
+                    bestPxR = np;
+                }
+                if (abs(dx) + abs(dy) <= 1) {
+                    maxBias = max(maxBias, g_taaBias.Load(int3(np, 0)));
+                }
+
+                float3 cRGB = SafeF3(max(g_taaCurColor.Load(int3(np, 0)).rgb, 0.0), 0.0);
+                float3 ycc  = RGBToYCoCg(TaaKarisFwd(cRGB));
+
+                m1 += ycc;
+                m2 += ycc * ycc;
+                mnBox = min(mnBox, ycc);
+                mxBox = max(mxBox, ycc);
+                if (abs(dx) + abs(dy) <= 1) {
+                    mnCross = min(mnCross, ycc);
+                    mxCross = max(mxCross, ycc);
+                }
+
+                float2 diff = (float2(np) + 0.5) - samplePosR;
+                float  w    = exp(-(kSharpXY.x * diff.x * diff.x + kSharpXY.y * diff.y * diff.y));
+                curWeightedYcc += ycc * w;
+                curWeightSum   += w;
+                if (dx == 0 && dy == 0) {
+                    centerHitW = exp(-2.2 * dot(diff, diff));
+                }
+            }
+        }
+        m1 *= (1.0 / 9.0);
+        m2 *= (1.0 / 9.0);
     }
 
     float3 curYcc = curWeightedYcc / max(curWeightSum, 1e-5);
-    m1 *= (1.0 / 9.0);
-    m2 *= (1.0 / 9.0);
-    float3 sigma = sqrt(max(m2 - m1 * m1, 0.0));
+    float3 sigma  = sqrt(max(m2 - m1 * m1, 0.0));
 
-    // Rounded diamond neighborhood envelope (average of 3x3 box & 5-tap cross -> eliminates diagonal ringing!)
+    // Rounded diamond neighborhood envelope (average of box & cross -> eliminates diagonal ringing!)
     float3 envMin = 0.5 * (mnBox + mnCross);
     float3 envMax = 0.5 * (mxBox + mxCross);
 
@@ -676,40 +966,47 @@ void CS_TAA_Resolve(uint3 dtid : SV_DispatchThreadID) {
     float3 histYcc = RGBToYCoCg(TaaKarisFwd(histRGB));
 
     float  speed     = length(mvRenderPx);
-    float  isCabin   = (bestD >= 0.90) ? 1.0 : 0.0;
+    float  isCabin   = centerIsCabin ? 1.0 : 0.0;
     float  bias      = maxBias;
     float  stability = clamp(d_taaParams.x, 0.50, 0.95);
 
-    // Tight variance gamma on moving vehicles/disocclusions; balanced stability on thin foliage/wires!
-    float  gamma  = lerp(1.05, 1.38, (stability - 0.50) * (1.0 / 0.45));
+    float  gamma  = lerp(1.05, 1.40, (stability - 0.50) * (1.0 / 0.45));
     gamma *= lerp(1.0, 0.72, saturate(bias * 1.25));
     gamma *= lerp(1.0, 0.85, saturate(speed * 0.035));
+    // V24.0 Distant Horizon & Foliage Anti-Shimmer Lock (reversed-Z < 0.022 = mid/far scenery > ~22m!)
+    bool   isFarScenery = (!centerIsCabin && centerD >= 0.009 && centerD < 0.022);
+    if (isFarScenery && bias < 0.08 && speed < 6.5) {
+        gamma *= 1.16;
+    }
     if (isCabin > 0.5) gamma = max(gamma, 1.15);
 
     float3 varMin  = max(envMin, m1 - gamma * sigma);
     float3 varMax  = min(envMax, m1 + gamma * sigma);
-    // Ensure valid min <= max even on degenerate gradients
     float3 aabbMin = min(varMin, curYcc);
     float3 aabbMax = max(varMax, curYcc);
 
     float3 clippedHistYcc = ClipYCoCgAABB(aabbMin, aabbMax, histYcc);
 
-    // 5. Adaptive Blend Factor (Native TAA vs Sub-Pixel TAAU Super-Resolution + Moving-Vehicle Reject!)
-    float baseAlpha = 1.0 - stability; // e.g., stability=0.88 -> baseAlpha=0.12
-    if (d_taaParams.z > 0.5) {
-        // TAAU upscaling: trust current frame strongly when jitter lands dead-center on a render texel!
+    // 5. Adaptive Blend Factor (Native TAA vs Sub-Pixel TAAU vs Anisotropic 200%/400% Karis SSAA+TAA!)
+    float baseAlpha = 1.0 - stability;
+    if (isUpscale) {
         baseAlpha = lerp(baseAlpha * 0.55, min(baseAlpha * 1.65, 0.24), centerHitW);
+    } else if (isSupersample) {
+        // V24.0: Only raise blend alpha when BOTH axes are supersampled (300%/400%); 200% (1x2) keeps full horizontal convergence!
+        float ss2D = saturate((min(d_scaleInfo.x, d_scaleInfo.y) - 1.0) * 1.2);
+        baseAlpha  = lerp(baseAlpha, max(baseAlpha * 1.30, 0.145), ss2D);
     }
 
-    // Gentle anti-flicker damping on steady thin high-contrast wires/fences/foliage when not disoccluded
     float edgeContrast = mxBox.x - mnBox.x;
-    if (bias < 0.12 && edgeContrast > 0.08 && speed < 3.5) {
-        baseAlpha *= 0.78;
+    if (bias < 0.12 && edgeContrast > 0.06 && speed < 4.5) {
+        baseAlpha *= 0.74;
+    }
+    if (isFarScenery && bias < 0.08 && speed < 6.5) {
+        baseAlpha *= 0.68;
     }
 
-    // Instant reactive history shedding on oncoming AI cars & disoccluded silhouettes (zero dark trails!)
     float alpha = lerp(baseAlpha, 0.88, saturate(bias * 1.20));
-    alpha = clamp(alpha, 0.04, 0.95);
+    alpha = clamp(alpha, 0.035, 0.95);
 
     float3 resolvedYcc = lerp(clippedHistYcc, curYcc, alpha);
     float3 resolvedRGB = saturate(SafeF3(TaaKarisInv(YCoCgToRGB(resolvedYcc)), 0.0));
@@ -717,7 +1014,7 @@ void CS_TAA_Resolve(uint3 dtid : SV_DispatchThreadID) {
 }
 
 // =============================================================================
-// PASS C: Fullscreen AMD FidelityFX RCAS Contrast-Adaptive Sharpen Blit -> Backbuffer
+// PASS D: Fullscreen True AMD FidelityFX RCAS Contrast-Adaptive Sharpen Blit -> Backbuffer
 // =============================================================================
 struct VSOut {
     float4 pos : SV_Position;
@@ -758,16 +1055,34 @@ float4 PS_DLSS_RCAS_Blit(VSOut i) : SV_Target {
         float3 mn4   = min(mnRGB, e);
         float3 mx4   = max(mxRGB, e);
 
+        // Official AMD FidelityFX RCAS lobe limiter guarantees [0,1] non-clipping without clamping back to [mn4,mx4]!
         float3 hitMin = mn4 / max(4.0 * mxRGB, 1e-4);
         float3 hitMax = (1.0 - mx4) / min(4.0 * mnRGB - 4.0, -1e-4);
         float3 lobe3  = max(-hitMin, hitMax);
         float  lobe   = max(-0.1875, min(max(lobe3.r, max(lobe3.g, lobe3.b)), 0.0)) * sharp;
 
-        float nz = saturate(abs(0.25 * (bL + dL + fL + hL) - eL) / max(max(max(bL, dL), max(fL, hL)) - min(min(bL, dL), min(fL, hL)), 1e-4));
-        lobe *= (1.0 - 0.5 * nz);
+        float lMax = max(max(max(bL, dL), max(fL, hL)), eL);
+        float lMin = min(min(min(bL, dL), min(fL, hL)), eL);
+        float nz   = saturate(abs(0.25 * (bL + dL + fL + hL) - eL) / max(lMax - lMin, 1e-4));
+        // V24.0 Edge-Masked Anti-Ringing Sharpening (sharpenmasked: suppresses white halos on distant powerlines/trees/sky edges!)
+        float edgeProtect = saturate(d_prevJitter.w);
+        float edgeAtten   = 1.0;
+        if (edgeProtect > 0.005) {
+            float aL = dot(SafeF3(max(g_dlssOutTex.Load(int3(clamp(px + int2(-1, -1), int2(0, 0), maxP), 0)).rgb, 0.0), e), float3(0.5, 1.0, 0.5));
+            float cL = dot(SafeF3(max(g_dlssOutTex.Load(int3(clamp(px + int2( 1, -1), int2(0, 0), maxP), 0)).rgb, 0.0), e), float3(0.5, 1.0, 0.5));
+            float gL = dot(SafeF3(max(g_dlssOutTex.Load(int3(clamp(px + int2(-1,  1), int2(0, 0), maxP), 0)).rgb, 0.0), e), float3(0.5, 1.0, 0.5));
+            float kL = dot(SafeF3(max(g_dlssOutTex.Load(int3(clamp(px + int2( 1,  1), int2(0, 0), maxP), 0)).rgb, 0.0), e), float3(0.5, 1.0, 0.5));
+            float gx = (cL + 2.0 * fL + kL) - (aL + 2.0 * dL + gL);
+            float gy = (gL + 2.0 * hL + kL) - (aL + 2.0 * bL + cL);
+            float sobelMag = sqrt(gx * gx + gy * gy) * 0.25;
+            float silMask  = smoothstep(0.16, 0.58, sobelMag);
+            edgeAtten = 1.0 - silMask * edgeProtect * 0.84;
+        }
+        float hiSpark = smoothstep(0.42, 1.05, lMax - lMin) * smoothstep(0.82, 1.60, lMax);
+        lobe *= (1.0 - 0.55 * nz) * (1.0 - 0.48 * hiSpark) * edgeAtten;
 
         float3 sharpRGB = (lobe * (b + d + f + h) + e) / max(4.0 * lobe + 1.0, 1e-4);
-        e = clamp(sharpRGB, mn4, mx4);
+        e = saturate(sharpRGB);
     }
 
     if (d_params.w > 0.5) {

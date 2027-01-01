@@ -8,54 +8,68 @@
 namespace ol {
 
 void LightingConfig::ResetStage2Defaults() {
-    s2SunKeyBoost       = 2.15f;
-    s2AmbientFill       = 0.66f;
-    s2SkyIBLStrength    = 0.90f;
-    s2AlbedoDepth       = 1.06f;
-    s2ContactAO         = 1.28f;
-    s2SpecIBL           = 0.96f;
-    s2Clearcoat         = 2.10f;
-    s2WetRoadDarken     = 1.18f;
-    s2Exposure          = 1.16f;
-    s2BloomScale        = 0.36f;
-    s2HighlightShoulder = 44.0f;
-    s2Contrast          = 1.05f;
-    s2Saturation        = 0.94f;
-    s2Temperature       = -0.04f;
+    configVersion       = 28;
+    s2SunKeyBoost       = 1.65f;
+    s2AmbientFill       = 0.42f;
+    s2SkyIBLStrength    = 0.88f;
+    s2AlbedoDepth       = 1.10f;
+    s2ContactAO         = 1.32f;
+    s2SpecIBL           = 0.95f;
+    s2Clearcoat         = 2.00f;
+    s2WetRoadDarken     = 1.05f;
+    s2Exposure          = 1.00f;
+    s2BloomScale        = 0.16f;
+    s2HighlightShoulder = 34.0f;
+    s2Contrast          = 1.20f;
+    s2Saturation        = 1.05f;
+    s2Temperature       = 0.00f;
     s2Tint              = 0.00f;
-    s2FoliageNatural    = 0.88f;
+    s2BlackPoint        = 0.44f;
+    s2FoliageNatural    = 0.75f;
+    s2Shadows           = 0.00f;
+    s2Highlights        = 0.00f;
+    s2Whites            = 0.00f;
+    s2Vibrance          = 1.10f;
+    s2DynamicContrast   = 0.26f;
+    s2NightExposure     = 1.02f;
+    s2MirrorBalance     = 0.96f;
+    s2Clarity           = 0.42f;
+    s2ColorProfile      = 0;
     enableStage3GI      = true;
-    s3SSGIIntensity     = 1.90f;
+    s3SSGIIntensity     = 0.42f;
     s3SSGIOcclusion     = 1.12f;
     s3SSGIRadius        = 22.0f;
-    s3SSRIntensity      = 2.05f;
-    s3SSRRoadGloss      = 0.14f;
-    s3SkyVividness      = 0.62f;
-    s3FogClear          = 0.42f;
-    s3SunScatter        = 0.78f;
-    s3CabinLight        = 1.15f;
-    s3GodRays           = 0.68f;
+    s3SSRIntensity      = 1.05f;
+    s3SSRRoadGloss      = 0.06f;
+    s3SkyVividness      = 0.55f;
+    s3FogClear          = 0.65f;
+    s3SunScatter        = 0.50f;
+    s3CabinLight        = 0.85f;
+    s3CabinExposure     = 1.22f;
+    s3GodRays           = 0.22f;
     s3Auto24h           = true;
-    s3NightBounce       = 1.55f;
+    s3NightBounce       = 1.35f;
     s3ContactShadows    = 1.08f;
-    s3DistanceShadows   = 1.05f;
-    s3OpticalGlare      = 0.36f;
+    s3DistanceShadows   = 0.80f;
+    s3OpticalGlare      = 0.08f;
     s3SVGFTemporal      = 0.86f;
-    s3MultiBounce       = 0.85f;
-    s3VolumetricClouds  = 0.48f;
-    s3CloudShadows      = 0.85f;
+    s3MultiBounce       = 0.65f;
+    s3VolumetricClouds  = 0.00f;
+    s3CloudShadows      = 0.45f;
     s3CloudCoverage     = 0.48f;
     s3AtmoMood          = 0;
     s3DebugView         = 0;
     s2UseTonyMcMapface  = true;
     s3UseUE5Atmo        = true;
     s3UseVBGI           = true;
+    s3UsePbrIBL         = true;
+    dlssEdgeProtect     = 0.60f;
     enableP2GbufferMaterials = true;
     p2TruckCoatQuality       = 1.15f;
     p2RoadMicroNormal        = 1.00f;
     p2FoliageVolume          = 1.00f;
     p2WaterGlassQuality      = 1.00f;
-    // V22.4: Keep legacy non-HDR Stage-1 switches disabled, and DO NOT overwrite user's AA/DLSS/PerfTier!
+    // V22.4+: Keep legacy non-HDR Stage-1 switches disabled, and DO NOT overwrite user's AA/DLSS/PerfTier!
     enableIBL                = false;
     enableGTAO               = false;
     enableTAA                = false;
@@ -86,71 +100,47 @@ void LightingConfig::ApplyPreset(PresetMode preset) {
         temperature = 0.01f;
         break;
     case PresetMode::GoldenHour:
-        // Stage-2/3: Dramatic warm golden-hour cinema sunset!
+        // V25.4 Calibrated Kodak Golden Film Cinema Preset
         ResetStage2Defaults();
-        s2SunKeyBoost       = 2.35f;
-        s2AmbientFill       = 0.36f;
-        s2SkyIBLStrength    = 0.90f;
-        s2AlbedoDepth       = 1.16f;
-        s2ContactAO         = 1.25f;
-        s2SpecIBL           = 1.00f;
-        s2Clearcoat         = 1.95f;
-        s2WetRoadDarken     = 1.10f;
-        s2Exposure          = 1.14f;
-        s2BloomScale        = 0.72f;
-        s2HighlightShoulder = 24.0f;
-        s2Contrast          = 1.24f;
-        s2Saturation        = 1.22f;
-        s2Temperature       = 0.16f;
-        s2Tint              = 0.02f;
-        s2FoliageNatural    = 0.55f;
-        s3SSGIIntensity     = 1.75f;
-        s3SunScatter        = 1.25f;
-        s3SkyVividness      = 1.15f;
+        s2ColorProfile      = 2;
+        s2SunKeyBoost       = 1.68f;
+        s2AmbientFill       = 0.46f;
+        s2Exposure          = 1.02f;
+        s2BloomScale        = 0.56f;
+        s2Contrast          = 1.15f;
+        s2Saturation        = 1.04f;
+        s2Temperature       = 0.04f;
+        s3SSGIIntensity     = 0.55f;
+        s3SunScatter        = 0.85f;
+        s3SkyVividness      = 0.95f;
         break;
     case PresetMode::OvercastNordic:
-        // Stage-2/3: Crisp European overcast / moody wet tarmac reflections
+        // V25.4 Calibrated Nordic Cool Moody Wet-Tarmac Preset
         ResetStage2Defaults();
-        s2SunKeyBoost       = 1.65f;
-        s2AmbientFill       = 0.55f;
-        s2SkyIBLStrength    = 0.88f;
-        s2AlbedoDepth       = 1.18f;
-        s2ContactAO         = 1.20f;
-        s2SpecIBL           = 1.05f;
-        s2Clearcoat         = 1.85f;
-        s2WetRoadDarken     = 1.30f;
-        s2Exposure          = 1.18f;
-        s2BloomScale        = 0.45f;
-        s2HighlightShoulder = 30.0f;
-        s2Contrast          = 1.18f;
-        s2Saturation        = 1.06f;
-        s2Temperature       = -0.07f;
-        s2Tint              = 0.00f;
-        s2FoliageNatural    = 0.65f;
-        s3SSRRoadGloss      = 0.40f;
-        s3SSRIntensity      = 1.50f;
+        s2ColorProfile      = 3;
+        s2SunKeyBoost       = 1.48f;
+        s2AmbientFill       = 0.56f;
+        s2Exposure          = 1.02f;
+        s2BloomScale        = 0.42f;
+        s2Contrast          = 1.14f;
+        s2Saturation        = 0.98f;
+        s2Temperature       = -0.04f;
+        s2WetRoadDarken     = 1.25f;
+        s3SSRRoadGloss      = 0.35f;
+        s3SSRIntensity      = 1.25f;
         break;
     case PresetMode::CrispNight:
-        // Stage-2/3: High-contrast crisp night headlights & dark asphalt
+        // V25.4 Calibrated Crisp Night Headlights & High-Contrast Asphalt Preset
         ResetStage2Defaults();
-        s2SunKeyBoost       = 1.82f;
-        s2AmbientFill       = 0.36f;
-        s2SkyIBLStrength    = 0.75f;
-        s2AlbedoDepth       = 1.18f;
-        s2ContactAO         = 1.30f;
-        s2SpecIBL           = 0.95f;
-        s2Clearcoat         = 1.90f;
-        s2WetRoadDarken     = 1.25f;
-        s2Exposure          = 1.15f;
-        s2BloomScale        = 0.68f;
-        s2HighlightShoulder = 26.0f;
-        s2Contrast          = 1.24f;
-        s2Saturation        = 1.12f;
-        s2Temperature       = -0.05f;
-        s2Tint              = 0.00f;
-        s2FoliageNatural    = 0.55f;
-        s3SSRRoadGloss      = 0.15f;
-        s3SSRIntensity      = 1.35f;
+        s2ColorProfile      = 0;
+        s2Exposure          = 1.00f;
+        s2NightExposure     = 1.12f;
+        s2BloomScale        = 0.58f;
+        s2Contrast          = 1.16f;
+        s2Saturation        = 1.02f;
+        s2Temperature       = -0.03f;
+        s3NightBounce       = 1.45f;
+        s3SSRIntensity      = 1.25f;
         break;
     default:
         break;
@@ -163,14 +153,6 @@ std::string Trim(const std::string& s) {
     if (a == std::string::npos) return "";
     size_t b = s.find_last_not_of(" \t\r\n");
     return s.substr(a, b - a + 1);
-}
-
-std::string WideToUtf8(const std::wstring& w) {
-    if (w.empty()) return {};
-    int sz = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
-    std::string out(sz, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), out.data(), sz, nullptr, nullptr);
-    return out;
 }
 } // namespace
 
@@ -186,6 +168,7 @@ bool LightingConfig::LoadFromFile(const std::wstring& path) {
 
     std::istringstream iss(content);
     std::string line;
+    int loadedConfigVer = 0;
     auto parseBool = [](const std::string& v) { return v == "1" || v == "true" || v == "True"; };
     while (std::getline(iss, line)) {
         line = Trim(line);
@@ -195,7 +178,8 @@ bool LightingConfig::LoadFromFile(const std::wstring& path) {
         std::string k = Trim(line.substr(0, eq));
         std::string v = Trim(line.substr(eq + 1));
         try {
-            if (k == "enabled") enabled = parseBool(v);
+            if (k == "configVersion") loadedConfigVer = std::stoi(v);
+            else if (k == "enabled") enabled = parseBool(v);
             else if (k == "inputIsSRGB") inputIsSRGB = parseBool(v);
             else if (k == "toggleMenuKey") toggleMenuKey = std::stoi(v);
             else if (k == "reversedZ") reversedZ = parseBool(v);
@@ -243,7 +227,17 @@ bool LightingConfig::LoadFromFile(const std::wstring& path) {
             else if (k == "s2Saturation") s2Saturation = std::stof(v);
             else if (k == "s2Temperature") s2Temperature = std::stof(v);
             else if (k == "s2Tint") s2Tint = std::stof(v);
+            else if (k == "s2BlackPoint") s2BlackPoint = std::max(0.0f, std::min(1.0f, std::stof(v)));
             else if (k == "s2FoliageNatural") s2FoliageNatural = std::stof(v);
+            else if (k == "s2Shadows") s2Shadows = std::max(-0.50f, std::min(0.50f, std::stof(v)));
+            else if (k == "s2Highlights") s2Highlights = std::max(-0.50f, std::min(0.50f, std::stof(v)));
+            else if (k == "s2Whites") s2Whites = std::max(-0.50f, std::min(0.50f, std::stof(v)));
+            else if (k == "s2Vibrance") s2Vibrance = std::max(0.50f, std::min(1.50f, std::stof(v)));
+            else if (k == "s2DynamicContrast") s2DynamicContrast = std::max(0.0f, std::min(1.0f, std::stof(v)));
+            else if (k == "s2NightExposure") s2NightExposure = std::max(0.50f, std::min(2.00f, std::stof(v)));
+            else if (k == "s2MirrorBalance") s2MirrorBalance = std::max(0.70f, std::min(1.30f, std::stof(v)));
+            else if (k == "s2Clarity") s2Clarity = std::max(0.0f, std::min(1.0f, std::stof(v)));
+            else if (k == "s2ColorProfile") s2ColorProfile = std::max(0, std::min(3, std::stoi(v)));
             else if (k == "enableStage3GI") enableStage3GI = parseBool(v);
             else if (k == "s3SSGIIntensity") s3SSGIIntensity = std::stof(v);
             else if (k == "s3SSGIOcclusion") s3SSGIOcclusion = std::stof(v);
@@ -254,6 +248,7 @@ bool LightingConfig::LoadFromFile(const std::wstring& path) {
             else if (k == "s3FogClear") s3FogClear = std::stof(v);
             else if (k == "s3SunScatter") s3SunScatter = std::stof(v);
             else if (k == "s3CabinLight") s3CabinLight = std::stof(v);
+            else if (k == "s3CabinExposure") s3CabinExposure = std::max(0.50f, std::min(2.20f, std::stof(v)));
             else if (k == "s3GodRays") s3GodRays = std::stof(v);
             else if (k == "s3Auto24h") s3Auto24h = parseBool(v);
             else if (k == "s3NightBounce") s3NightBounce = std::stof(v);
@@ -265,10 +260,11 @@ bool LightingConfig::LoadFromFile(const std::wstring& path) {
             else if (k == "s3VolumetricClouds") s3VolumetricClouds = std::stof(v);
             else if (k == "s3CloudShadows") s3CloudShadows = std::stof(v);
             else if (k == "s3CloudCoverage") s3CloudCoverage = std::stof(v);
-            else if (k == "s3AtmoMood") s3AtmoMood = std::stoi(v);
+            else if (k == "s3AtmoMood") s3AtmoMood = std::max(0, std::min(4, std::stoi(v)));
             else if (k == "s2UseTonyMcMapface") s2UseTonyMcMapface = parseBool(v);
             else if (k == "s3UseUE5Atmo") s3UseUE5Atmo = parseBool(v);
             else if (k == "s3UseVBGI") s3UseVBGI = parseBool(v);
+            else if (k == "s3UsePbrIBL") s3UsePbrIBL = parseBool(v);
             else if (k == "enableP2GbufferMaterials") enableP2GbufferMaterials = parseBool(v);
             else if (k == "p2TruckCoatQuality") p2TruckCoatQuality = std::stof(v);
             else if (k == "p2RoadMicroNormal") p2RoadMicroNormal = std::stof(v);
@@ -277,6 +273,7 @@ bool LightingConfig::LoadFromFile(const std::wstring& path) {
             else if (k == "dlssMode") dlssMode = std::max(0, std::min(3, std::stoi(v)));
             else if (k == "dlssPreset") dlssPreset = std::max(0, std::min(4, std::stoi(v)));
             else if (k == "dlssSharpness") dlssSharpness = std::max(0.0f, std::min(1.0f, std::stof(v)));
+            else if (k == "dlssEdgeProtect") dlssEdgeProtect = std::max(0.0f, std::min(1.0f, std::stof(v)));
             else if (k == "dlssReactiveBias") dlssReactiveBias = std::max(0.0f, std::min(1.0f, std::stof(v)));
             else if (k == "taaStability") taaStability = std::max(0.50f, std::min(0.95f, std::stof(v)));
             else if (k == "s3PerfTier") s3PerfTier = std::max(0, std::min(2, std::stoi(v)));
@@ -285,7 +282,23 @@ bool LightingConfig::LoadFromFile(const std::wstring& path) {
             else if (k == "dxrReflMaxDist") dxrReflMaxDist = std::stof(v);
         } catch (...) {}
     }
-    Logger::Info("Config loaded from file.");
+    autoExposureMin = std::max(0.05f, std::min(4.0f, autoExposureMin));
+    autoExposureMax = std::max(autoExposureMin, std::min(8.0f, autoExposureMax));
+    if (loadedConfigVer < 28) {
+        ResetStage2Defaults();
+        configVersion = 29;
+        SaveToFile(path);
+        Logger::Info("Config auto-migrated from v%d -> V25.4 defaults (DLSS/TAA/PerfTier preserved).", loadedConfigVer);
+    } else if (loadedConfigVer < 29) {
+        // Non-destructive V25.4.1 migration: lift old dark default s3CabinExposure (0.94 -> 1.22) while keeping user's profile & sliders!
+        if (s3CabinExposure <= 0.98f) s3CabinExposure = 1.22f;
+        configVersion = 29;
+        SaveToFile(path);
+        Logger::Info("Config auto-migrated from v%d -> v29 (lifted default cabin brightness to 1.22, custom settings preserved).", loadedConfigVer);
+    } else {
+        configVersion = loadedConfigVer;
+        Logger::Info("Config loaded from file (v%d).", configVersion);
+    }
     return true;
 }
 
@@ -293,6 +306,7 @@ bool LightingConfig::SaveToFile(const std::wstring& path) const {
     FILE* fp = _wfopen(path.c_str(), L"wb");
     if (!fp) return false;
     fprintf(fp, "[General]\n");
+    fprintf(fp, "configVersion=%d\n", configVersion);
     fprintf(fp, "enabled=%d\n", enabled ? 1 : 0);
     fprintf(fp, "inputIsSRGB=%d\n", inputIsSRGB ? 1 : 0);
     fprintf(fp, "toggleMenuKey=%d\n", toggleMenuKey);
@@ -338,7 +352,17 @@ bool LightingConfig::SaveToFile(const std::wstring& path) const {
     fprintf(fp, "s2Saturation=%.3f\n", s2Saturation);
     fprintf(fp, "s2Temperature=%.3f\n", s2Temperature);
     fprintf(fp, "s2Tint=%.3f\n", s2Tint);
+    fprintf(fp, "s2BlackPoint=%.3f\n", s2BlackPoint);
     fprintf(fp, "s2FoliageNatural=%.3f\n", s2FoliageNatural);
+    fprintf(fp, "s2Shadows=%.3f\n", s2Shadows);
+    fprintf(fp, "s2Highlights=%.3f\n", s2Highlights);
+    fprintf(fp, "s2Whites=%.3f\n", s2Whites);
+    fprintf(fp, "s2Vibrance=%.3f\n", s2Vibrance);
+    fprintf(fp, "s2DynamicContrast=%.3f\n", s2DynamicContrast);
+    fprintf(fp, "s2NightExposure=%.3f\n", s2NightExposure);
+    fprintf(fp, "s2MirrorBalance=%.3f\n", s2MirrorBalance);
+    fprintf(fp, "s2Clarity=%.3f\n", s2Clarity);
+    fprintf(fp, "s2ColorProfile=%d\n", s2ColorProfile);
 
     fprintf(fp, "\n[Stage3_SSGI_SSR]\n");
     fprintf(fp, "enableStage3GI=%d\n", enableStage3GI ? 1 : 0);
@@ -351,6 +375,7 @@ bool LightingConfig::SaveToFile(const std::wstring& path) const {
     fprintf(fp, "s3FogClear=%.3f\n", s3FogClear);
     fprintf(fp, "s3SunScatter=%.3f\n", s3SunScatter);
     fprintf(fp, "s3CabinLight=%.3f\n", s3CabinLight);
+    fprintf(fp, "s3CabinExposure=%.3f\n", s3CabinExposure);
     fprintf(fp, "s3GodRays=%.3f\n", s3GodRays);
     fprintf(fp, "s3Auto24h=%d\n", s3Auto24h ? 1 : 0);
     fprintf(fp, "s3NightBounce=%.3f\n", s3NightBounce);
@@ -366,6 +391,7 @@ bool LightingConfig::SaveToFile(const std::wstring& path) const {
     fprintf(fp, "s2UseTonyMcMapface=%d\n", s2UseTonyMcMapface ? 1 : 0);
     fprintf(fp, "s3UseUE5Atmo=%d\n", s3UseUE5Atmo ? 1 : 0);
     fprintf(fp, "s3UseVBGI=%d\n", s3UseVBGI ? 1 : 0);
+    fprintf(fp, "s3UsePbrIBL=%d\n", s3UsePbrIBL ? 1 : 0);
     fprintf(fp, "enableP2GbufferMaterials=%d\n", enableP2GbufferMaterials ? 1 : 0);
     fprintf(fp, "p2TruckCoatQuality=%.3f\n", p2TruckCoatQuality);
     fprintf(fp, "p2RoadMicroNormal=%.3f\n", p2RoadMicroNormal);
@@ -376,6 +402,7 @@ bool LightingConfig::SaveToFile(const std::wstring& path) const {
     fprintf(fp, "dlssMode=%d\n", dlssMode);
     fprintf(fp, "dlssPreset=%d\n", dlssPreset);
     fprintf(fp, "dlssSharpness=%.3f\n", dlssSharpness);
+    fprintf(fp, "dlssEdgeProtect=%.3f\n", dlssEdgeProtect);
     fprintf(fp, "dlssReactiveBias=%.3f\n", dlssReactiveBias);
     fprintf(fp, "taaStability=%.3f\n", taaStability);
     fprintf(fp, "s3PerfTier=%d\n", s3PerfTier);

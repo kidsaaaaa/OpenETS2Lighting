@@ -6,12 +6,21 @@ Texture2D g_tex0 : register(t0);
 Texture2D g_tex1 : register(t1);
 Texture2D g_tex2 : register(t2);
 
+float SafeFinite1_HDR(float v, float fb) {
+    return ((asuint(v) & 0x7F800000u) != 0x7F800000u) ? v : fb;
+}
+
+float3 SafeFinite3_HDR(float3 v, float3 fb) {
+    uint3 e = asuint(v) & 0x7F800000u;
+    return all(e != 0x7F800000u) ? v : fb;
+}
+
 // -----------------------------------------------------------------------------
 // PASS 4: Auto-Exposure Luminance Downsample & Exponential Temporal Adaptation
 // -----------------------------------------------------------------------------
 float4 PS_LumInit(VSOut i) : SV_Target {
     // Center-weighted log-luminance (focuses more on road ahead & less on bright sky edges)
-    float3 c = g_tex0.SampleLevel(g_linearClamp, i.uv, 0).rgb;
+    float3 c = SafeFinite3_HDR(max(g_tex0.SampleLevel(g_linearClamp, i.uv, 0).rgb, 0.0), 0.18);
     if (g_flags0.z > 0.5) c = SRGBToLinear(c);
     float lum = max(Luminance(c), 1e-4);
     float2 centered = i.uv * 2.0 - 1.0;
@@ -30,16 +39,20 @@ float4 PS_LumAdapt(VSOut i) : SV_Target {
         for (int x = 0; x < 8; ++x) {
             float2 uv = (float2(x, y) + 0.5) / 8.0;
             float2 s = g_tex0.SampleLevel(g_linearClamp, uv, 0).rg;
-            sumLog += s.x;
-            sumW += max(s.y, 1e-4);
+            sumLog += SafeFinite1_HDR(s.x, 0.0);
+            sumW += max(SafeFinite1_HDR(s.y, 1e-4), 1e-4);
         }
     }
     float avgLum = exp2(sumLog / max(sumW, 1e-4));
     float keyValue = 0.16; // Conservative middle-gray target (avoid over-brightening overcast/rainy scenes)
-    float targetExp = clamp(keyValue / max(avgLum, 0.03), g_hdrParams1.x, g_hdrParams1.y);
+    float minExp = max(g_hdrParams1.x, 0.05);
+    float maxExp = max(g_hdrParams1.y, minExp);
+    float targetExp = clamp(keyValue / max(avgLum, 0.03), minExp, maxExp);
 
     float prevExp = g_tex1.SampleLevel(g_pointClamp, float2(0.5, 0.5), 0).r;
-    if (g_flags0.w < 1.5 || prevExp <= 0.001 || isnan(prevExp)) {
+    bool  prevFinite = ((asuint(prevExp) & 0x7F800000u) != 0x7F800000u);
+    // V22.5 Fix: Check g_bloomParams.w (m_lumAdaptValid) & exact IEEE-754 finiteness (catches +Inf AND fresh re-enable!)
+    if (g_bloomParams.w < 0.5 || g_flags0.w < 0.5 || !prevFinite || prevExp <= 0.001 || prevExp > 64.0) {
         return float4(targetExp, targetExp, targetExp, 1.0);
     }
 
@@ -66,11 +79,11 @@ float4 PS_BloomBright(VSOut i) : SV_Target {
     float expScale = (g_hdrParams0.y > 0.5) ? g_tex1.SampleLevel(g_pointClamp, float2(0.5, 0.5), 0).r : 1.0;
     expScale *= exp2(g_hdrParams0.z);
 
-    // 4-tap Karis-weighted average to kill single-pixel specular fireflies
-    float3 c0 = g_tex0.SampleLevel(g_linearClamp, i.uv + float2(-t.x, -t.y), 0).rgb;
-    float3 c1 = g_tex0.SampleLevel(g_linearClamp, i.uv + float2( t.x, -t.y), 0).rgb;
-    float3 c2 = g_tex0.SampleLevel(g_linearClamp, i.uv + float2(-t.x,  t.y), 0).rgb;
-    float3 c3 = g_tex0.SampleLevel(g_linearClamp, i.uv + float2( t.x,  t.y), 0).rgb;
+    // 4-tap Karis-weighted average to kill single-pixel specular fireflies (V22.5: NaN/Inf safe!)
+    float3 c0 = SafeFinite3_HDR(max(g_tex0.SampleLevel(g_linearClamp, i.uv + float2(-t.x, -t.y), 0).rgb, 0.0), 0.0);
+    float3 c1 = SafeFinite3_HDR(max(g_tex0.SampleLevel(g_linearClamp, i.uv + float2( t.x, -t.y), 0).rgb, 0.0), 0.0);
+    float3 c2 = SafeFinite3_HDR(max(g_tex0.SampleLevel(g_linearClamp, i.uv + float2(-t.x,  t.y), 0).rgb, 0.0), 0.0);
+    float3 c3 = SafeFinite3_HDR(max(g_tex0.SampleLevel(g_linearClamp, i.uv + float2( t.x,  t.y), 0).rgb, 0.0), 0.0);
     if (g_flags0.z > 0.5) {
         c0 = SRGBToLinear(c0);
         c1 = SRGBToLinear(c1);

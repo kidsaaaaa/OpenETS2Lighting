@@ -83,8 +83,11 @@ PSOut main(PSIn i) {
     float  vanBlend = hasCanAO ? (cb0[9].w * 0.75) : 0.0;
     float  cardKeep = 1.0 + vanBlend * distFade;
     // Pull flat 2D card normals more smoothly toward spherical canopy normal when folVol > 0
+    // V22.5 Fix: Guard against opposing-card cancellation (macroN + (rawN - macroN) * 0.5 == 0 -> NaN!)
     cardKeep *= lerp(1.0, hasCanAO ? 0.58 : 0.72, folW);
-    float3 finalN   = normalize(macroN + (i.normV - macroN) * cardKeep);
+    float3 blendedN = macroN + (rawN - macroN) * cardKeep;
+    float  bnLen2   = dot(blendedN, blendedN);
+    float3 finalN   = (bnLen2 > 1e-4) ? (blendedN * rsqrt(bnLen2)) : rawN;
 
     float  finalViewZ = i.viewP.z + 2.0 * rawTrans * i.normV.z;
 

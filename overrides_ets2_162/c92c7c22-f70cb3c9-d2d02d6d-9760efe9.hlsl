@@ -22,6 +22,10 @@ cbuffer OLStage2 : register(b13) {
     float4 ol_p7; // x=p2FoliageVolume
 };
 
+cbuffer OLObjMV : register(b11) {
+    float4 ol_objInfo; // V23.0 x=objId (1..255, 0=static/untracked), yzw=reserved
+};
+
 SamplerState s0 : register(s0);
 SamplerState s1 : register(s1);
 
@@ -41,6 +45,7 @@ struct PSOut {
     float4 o1 : SV_Target1;
     float4 o2 : SV_Target2;
     uint4  o3 : SV_Target3;
+    float2 o4 : SV_Target4; // V23.0 Per-Object 3D MV tag: (objId, svPos.z)
 };
 
 float Luma(float3 c) {
@@ -90,7 +95,7 @@ PSOut main(PSIn i) {
     float3 viewR  = i.viewP - 2.0 * dot(N, i.viewP) * N;
     float  vpLen2 = dot(i.viewP, i.viewP);
     float  invLen = rsqrt(max(vpLen2, 1e-8));
-    float  yBoost = saturate(vpLen2 * 0.000011 - 0.000011) * 20.0 + 1.0;
+    float  dist   = abs(i.viewP.z);
     float3 viewRUnit = viewR * invLen;
 
     float NdotR     = dot(N, viewRUnit);
@@ -101,6 +106,19 @@ PSOut main(PSIn i) {
     float f5        = (f1 * f1) * (f1 * f1) * f1;
     float fCoat     = pow(max(f1, 1e-4), 2.5); // Automotive curved-door clearcoat response (rich 45..75 deg sky wrap!)
 
+    // Distinguish bare chrome/mirror metal vs far AI LOD1 opaque dark windshields vs painted bodywork!
+    float hasEnv         = smoothstep(0.015, 0.14, envMask);
+    float specLum        = Luma(specRGB);
+    float albedoLum      = Luma(baseAlb);
+    float albMax         = max(baseAlb.r, max(baseAlb.g, baseAlb.b));
+    float albMin         = min(baseAlb.r, min(baseAlb.g, baseAlb.b));
+    float relChroma      = (albMax - albMin) / max(albMax, 1e-4);
+    // V25.3.1: Require bright silver/white albedo for bare chrome so dark tinted LOD1 windshields NEVER turn into white mirrors!
+    float isChrome       = saturate(smoothstep(0.18, 0.34, albedoLum) * smoothstep(0.38, 0.78, envMask) * smoothstep(0.28, 0.65, specLum) * (1.0 - smoothstep(0.18, 0.42, relChroma)));
+    float isDarkLodGlass = saturate(smoothstep(0.16, 0.06, albedoLum) * (1.0 - smoothstep(0.16, 0.34, relChroma)) * smoothstep(0.30, 0.65, envMask) * smoothstep(28.0, 58.0, dist));
+
+    float yBoostRaw = saturate(vpLen2 * 0.000011 - 0.000011) * 20.0 + 1.0;
+    float yBoost    = lerp(yBoostRaw, 1.0 + (yBoostRaw - 1.0) * 0.22, isDarkLodGlass * p2Coat);
     float3 worldR;
     worldR.x = dot(cb0[4].xyz, viewR);
     worldR.y = dot(cb0[5].xyz, viewR) * yBoost;
@@ -112,25 +130,18 @@ PSOut main(PSIn i) {
     float3 envSharpAA = t7.SampleLevel(s1, worldR, aaMip).rgb * envTint;
     float3 envBroadAA = t7.SampleLevel(s1, worldR, max(aaMip, 2.50)).rgb * envTint;
 
-    // Distinguish bare chrome/mirror metal from painted NPC car bodywork (matte trim/rubber stays untouched!)
-    float hasEnv    = smoothstep(0.015, 0.14, envMask);
-    float specLum   = Luma(specRGB);
-    float albMax    = max(baseAlb.r, max(baseAlb.g, baseAlb.b));
-    float albMin    = min(baseAlb.r, min(baseAlb.g, baseAlb.b));
-    float relChroma = (albMax - albMin) / max(albMax, 1e-4);
-    float isChrome  = saturate(smoothstep(0.38, 0.78, envMask) * smoothstep(0.28, 0.65, specLum) * (1.0 - smoothstep(0.18, 0.42, relChroma)));
-
     float edgeAtten = lerp(1.0, 0.44, curvVar);
     // True automotive clearcoat Fresnel (deep head-on 0.04 -> lush curved-door/fender sky reflection -> 1.0 grazing!)
-    float paintFres = lerp(0.042, 1.0, fCoat);
+    // Far LOD1 opaque tinted glass uses steep laminated glass Schlick f5 matching close LOD0 eut2.glass seamlessly!
+    float paintFres = lerp(lerp(0.042, 1.0, fCoat), lerp(0.036, 0.85, f5), isDarkLodGlass);
     float metalFres = lerp(0.62, 1.0, f5);
     float physFres  = lerp(paintFres, metalFres, isChrome) * edgeAtten;
 
-    // Rich paint-tinted broad basecoat sheen kills flat toy-car appearance while preserving chrome neutrality
+    // Rich paint-tinted broad basecoat sheen kills flat toy-car appearance while preserving chrome neutrality & dark LOD1 glass
     float3 coatTint   = lerp(saturate(baseAlb * 2.4 + 0.16), float3(1.0, 1.0, 1.0), isChrome);
-    float  envScale   = lerp(1.0 + 0.62 * coatGain, 1.0 + 0.18 * coatGain, isChrome);
+    float  envScale   = lerp(lerp(1.0 + 0.62 * coatGain, 1.0 + 0.18 * coatGain, isChrome), 0.46, isDarkLodGlass);
     float3 clearLobe  = envSharpAA * physFres * envScale;
-    float3 baseSheen  = envBroadAA * coatTint * lerp(0.05 + 0.48 * fCoat, 0.18, isChrome) * edgeAtten * (0.38 * coatGain);
+    float3 baseSheen  = envBroadAA * coatTint * lerp(0.05 + 0.48 * fCoat, 0.18, isChrome) * edgeAtten * (0.38 * coatGain) * (1.0 - isDarkLodGlass * 0.92);
     float3 p2EnvRGB   = (clearLobe + baseSheen) * envMask;
     float3 vanEnvRGB  = envVanilla * (vanFres * envMask);
 
@@ -155,5 +166,6 @@ PSOut main(PSIn i) {
     uint wetPacked = (uint)min(cb0[2].x * 4096.0, 16383.0);
     uint flagBit   = ((uint)cb0[3].x) & 1u;
     o.o3 = uint4(rx, ry, wetPacked << 2, 0x00009f80u | (flagBit << 13));
+    o.o4 = float2(ol_objInfo.x, i.svPos.z);
     return o;
 }

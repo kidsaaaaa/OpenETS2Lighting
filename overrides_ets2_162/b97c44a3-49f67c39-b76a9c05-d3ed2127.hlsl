@@ -54,9 +54,12 @@ float4 main(PSIn i) : SV_Target0 {
     float decalW = hasOL ? saturate(ol_p7.w) : 0.0;
     float rain   = hasOL ? saturate(ol_p6.y) : 0.0;
 
-    // Stage-2 ambient harmony (ol_p0.y = s2AmbientFill!) so road decals blend seamlessly with adjacent tarmac
-    float  ambScale = lerp(1.0, clamp(ol_p0.y, 0.45, 1.25), decalW * 0.65);
-    float3 totalDiff = cb0[6].xyz * (cb0[0].w * ambScale) + lightDiff;
+    // V22.5 Stage-2 daytime sunKeyBoost + ambient harmony so crosswalks & patches match adjacent Stage-2 road brightness!
+    float  ambLum    = Luma(cb0[6].xyz);
+    float  dayFactor = smoothstep(0.055, 0.220, ambLum);
+    float  sunBoost  = lerp(1.0, lerp(1.0, clamp(ol_p0.x, 0.70, 3.0), 0.72), dayFactor * decalW);
+    float  ambScale  = lerp(1.0, clamp(ol_p0.y, 0.45, 1.25), decalW * 0.65);
+    float3 totalDiff = cb0[6].xyz * (cb0[0].w * ambScale) + lightDiff * sunBoost;
 
     float3 vcol2   = i.color0.xyz * 2.0;
     float3 albedo  = (baseTex.xyz * cb0[0].xyz) * vcol2;

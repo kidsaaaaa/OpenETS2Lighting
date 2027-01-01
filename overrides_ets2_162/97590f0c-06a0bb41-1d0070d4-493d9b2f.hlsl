@@ -21,6 +21,9 @@ cbuffer OLStage2 : register(b13) {
     float4 ol_p5;
     float4 ol_p6; // x=hasWorldCamPos, y=liveRainLevel, z=p2TruckCoatQuality, w=p2RoadMicroNormal
     float4 ol_p7; // x=p2FoliageVolume, y=elapsedSec, z=enableRoadVSCB, w=p2WaterGlassQuality
+    float4 ol_p8;
+    float4 ol_p9;
+    float4 ol_p10;
 };
 
 SamplerState s0 : register(s0);
@@ -63,7 +66,9 @@ bool ExtractRoadMV(out float3 R0, out float3 R1, out float3 R2, out float3 t) {
         bool lenOK  = (abs(dot(r0.xyz, r0.xyz) - 1.0) < 0.05) &&
                       (abs(dot(r1.xyz, r1.xyz) - 1.0) < 0.05) &&
                       (abs(dot(r2.xyz, r2.xyz) - 1.0) < 0.05);
-        bool ortOK  = (abs(dot(r0.xyz, r1.xyz)) < 0.05) && (abs(dot(r0.xyz, r2.xyz)) < 0.05);
+        bool ortOK  = (abs(dot(r0.xyz, r1.xyz)) < 0.05) &&
+                      (abs(dot(r0.xyz, r2.xyz)) < 0.05) &&
+                      (abs(dot(r1.xyz, r2.xyz)) < 0.05);
         if (row3OK && lenOK && ortOK) {
             R0 = r0.xyz; R1 = r1.xyz; R2 = r2.xyz; t = float3(r0.w, r1.w, r2.w);
             return true;
@@ -103,36 +108,31 @@ float2 EvalRippleLayer(float2 worldXZ, float cellScale, float period, float tSec
     return grad;
 }
 
-float3 ApplyGBufferRainRipples(float3 baseN, float3 viewP, float2 uvFallback, float3 T, float3 B,
+float3 ApplyGBufferRainRipples(float3 baseN, float3 viewP,
                                float wetness, float rain, float dist, float roadStr) {
     float ripFade = 1.0 - smoothstep(9.5, 34.0, dist);
     float ripAmt  = saturate(wetness * 1.60) * saturate(rain) * ripFade * saturate(roadStr);
     if (ripAmt <= 0.005) return baseN;
 
     float3 R0, R1, R2, t;
-    bool   useVS = ExtractRoadMV(R0, R1, R2, t);
-    float2 worldXZ;
-    float3 axisX = T;
-    float3 axisZ = B;
-    if (useVS) {
-        float nLocalY = baseN.x * R0.y + baseN.y * R1.y + baseN.z * R2.y;
-        float gndMask = smoothstep(0.35, 0.65, nLocalY);
-        if (gndMask <= 0.01) return baseN;
-        ripAmt *= gndMask;
-        float3 dv = viewP - t;
-        float3 pLocal = dv.x * R0 + dv.y * R1 + dv.z * R2;
-        worldXZ = WrapMod2_R(pLocal.xz, 256.0);
-        axisX   = float3(R0.x, R1.x, R2.x);
-        axisZ   = float3(R0.z, R1.z, R2.z);
-    } else {
-        worldXZ = uvFallback * 4.0;
-    }
+    if (!ExtractRoadMV(R0, R1, R2, t)) return baseN;
+
+    float nLocalY = baseN.x * R0.y + baseN.y * R1.y + baseN.z * R2.y;
+    float gndMask = smoothstep(0.35, 0.65, nLocalY);
+    if (gndMask <= 0.01) return baseN;
+    ripAmt *= gndMask;
+    float3 dv = viewP - t;
+    float3 pLocal = dv.x * R0 + dv.y * R1 + dv.z * R2;
+    float2 worldXZ = WrapMod2_R(pLocal.xz, 256.0);
+    float3 axisX   = float3(R0.x, R1.x, R2.x);
+    float3 axisZ   = float3(R0.z, R1.z, R2.z);
 
     float  tSec = ol_p7.y;
     float2 g0   = EvalRippleLayer(worldXZ, 1.50, 384.0, tSec, 1.7);
     float2 g1   = EvalRippleLayer(worldXZ + float2(5.3, 9.1), 2.25, 576.0, tSec * 1.18 + 0.37, 13.3);
     float2 grad = clamp((g0 * 0.72 + g1 * 0.52) * (0.155 * ripAmt), -0.16, 0.16);
-    return normalize(baseN + axisX * grad.x + axisZ * grad.y);
+    float3 rn   = baseN + axisX * grad.x + axisZ * grad.y;
+    return rn * rsqrt(max(dot(rn, rn), 1e-8));
 }
 
 PSOut main(PSIn i) {
@@ -157,34 +157,43 @@ PSOut main(PSIn i) {
     B = (bLen2 > 1e-10) ? (B * rsqrt(bLen2)) : float3(0.0, 1.0, 0.0);
 
     float4 baseTex = t6.Sample(s0, i.uv0);
+    float  glossM1 = t6.SampleBias(s0, i.uv0, 1.8).w;
+    float  glossM2 = t6.SampleBias(s0, i.uv0, 3.0).w;
     float2 rawNmXY = t14.Sample(s1, i.uv0).xy * 2.007812 - 1.007812;
 
     bool  hasOL    = (ol_p0.x > 0.01);
     float roadStr  = hasOL ? clamp(ol_p6.w, 0.0, 2.0) : 0.0;
     float rain     = hasOL ? saturate(ol_p6.y) : 0.0;
+    float wetDep   = (hasOL && ol_p8.y > 0.5) ? max(rain, saturate(ol_p10.x)) : rain;
+    float wetDrive = max(rain, wetDep * 0.92);
     float dist     = abs(i.viewP.z);
     float nearFade = 1.0 - smoothstep(16.0, 58.0, dist);
 
-    float matMask  = saturate(cb0[2].x * 2.0);
-    float wetness  = saturate((baseTex.w - 0.005) * (7.5 + 4.5 * rain)) * rain * matMask * saturate(roadStr);
-    float wetFilm  = saturate(rain * 1.15) * matMask * saturate(roadStr);
+    float matMask    = saturate(cb0[2].x * 2.0);
+    float aaGloss    = max(glossM1 * 0.95, glossM2 * 1.10);
+    float effGlossAA = lerp(baseTex.w, max(baseTex.w, aaGloss), lerp(0.30, 0.95, smoothstep(14.0, 56.0, dist)));
+    float wetness    = saturate((effGlossAA - 0.005) * (7.2 + 5.2 * wetDep)) * wetDrive * matMask * saturate(roadStr);
+    float wetFilm    = saturate(wetDrive * 1.12) * matMask * saturate(roadStr);
 
     float  nmScale = lerp(1.0, lerp(1.22, 0.35, wetness), saturate(roadStr) * nearFade);
     float2 nmXY    = clamp(rawNmXY * nmScale, -0.95, 0.95);
     float  nmZ     = sqrt(max(1.0 - dot(nmXY, nmXY), 0.0));
     float  nmAO    = min(nmZ * 0.399902 + 0.600098, 1.0);
-    float3 finalN  = normalize(T * nmXY.x + B * nmXY.y + Nv * nmZ);
-    finalN         = ApplyGBufferRainRipples(finalN, i.viewP, i.uv0, T, B, wetness, rain, dist, roadStr);
+    float3 nSum    = T * nmXY.x + B * nmXY.y + Nv * nmZ;
+    float  nLen2   = dot(nSum, nSum);
+    float3 finalN  = (nLen2 > 1e-8) ? (nSum * rsqrt(nLen2)) : float3(0.0, 1.0, 0.0);
+    finalN         = ApplyGBufferRainRipples(finalN, i.viewP, wetness, rain, dist, roadStr);
 
     float3 vcol2   = i.color0.xyz * 2.0;
     float3 albedo  = ((baseTex.xyz * cb0[0].xyz) * vcol2) * nmAO;
     float3 specRGB = (baseTex.w * cb0[1].xyz) * vcol2;
     float  shin    = cb0[1].w;
 
-    float rainDark = lerp(1.0, lerp(0.84, 0.38, wetness), wetFilm);
+    float rainDark   = lerp(1.0, lerp(0.84, 0.38, wetness), wetFilm);
+    float farShinCap = lerp(56.0, 24.0, smoothstep(34.0, 115.0, dist));
     albedo *= rainDark;
     specRGB = specRGB * (1.0 + 0.55 * wetness) + (0.012 * wetness) * vcol2;
-    shin    = lerp(shin, max(shin, 58.0), wetness * wetness);
+    shin    = lerp(shin, max(shin, farShinCap), wetness * wetness);
 
     o.o0 = float4(finalN, i.viewP.z);
     o.o1 = float4(specRGB, shin);

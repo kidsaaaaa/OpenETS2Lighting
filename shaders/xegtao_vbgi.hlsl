@@ -140,9 +140,11 @@ void CS_XeGTAO_VBGI_Main(uint3 dtid : SV_DispatchThreadID) {
 
     // Dual-zone physical tuning:
     //   - Inside 1st-person truck cabin (< 3.2m): razor-sharp 0.65m radius & 0.14m finite thickness for leather/buttons!
-    //   - Exterior world (>= 3.2m): wide macro GI radius (up to 22m) & finite thickness (1.35m) -> ZERO pole/fence halos!
+    //   - Exterior world (>= 3.2m): wide 22m GI bounce reach decoupled from local physical AO radius (4.2..9.0m) +
+    //     smooth radial/UV/screen-edge taper -> ZERO giant camera-moving square dark shadow box around trucks!
     bool  isCabin     = (dist < 3.2);
     float worldRadius = isCabin ? 0.65 : clamp(v_params.x, 6.0, 26.0);
+    float aoRadius    = isCabin ? 0.65 : clamp(v_params.x * 0.40, 4.2, 9.0);
     float thickness   = isCabin ? max(v_flags.x, 0.08) : clamp(dist * 0.065, 0.45, max(v_flags.y, 1.45));
 
     // V21.4 Exact Frustum-Anisotropic UV Radius (100% circular in 3D view-space at 50%/75%/100%/200%/400% scaling!)
@@ -152,8 +154,8 @@ void CS_XeGTAO_VBGI_Main(uint3 dtid : SV_DispatchThreadID) {
     float2 uvScale   = abs(ets_cb0[0].zw * ets_cb0[3].zw);
     float2 pxPerUnit = (gbufScale * v_fullSize.zw) / max(uvScale, 1e-5);
     float2 rawUVRad  = (worldRadius / max(dist, 0.35)) * pxPerUnit;
-    float  uvMinR    = isCabin ? 0.025 : 0.045;
-    float  uvMaxR    = isCabin ? 0.160 : 0.360;
+    float  uvMinR    = isCabin ? 0.025 : 0.040;
+    float  uvMaxR    = isCabin ? 0.160 : 0.220;
     float  domRad    = max(rawUVRad.x, rawUVRad.y);
     float  radScale  = (domRad > 1e-5) ? (clamp(domRad, uvMinR, uvMaxR) / domRad) : 1.0;
     float2 uvRad2    = rawUVRad * radScale;
@@ -174,7 +176,11 @@ void CS_XeGTAO_VBGI_Main(uint3 dtid : SV_DispatchThreadID) {
         float phi = ((float(sl) + noise.x) / float(SLICES)) * PI;
         float2 omega = float2(cos(phi), sin(phi));
         float2 sliceUVSpan = float2(omega.x, -omega.y) * uvRad2;
-        float2 minStepUV   = float2(omega.x, -omega.y) * (v_halfSize.zw * 1.4);
+        // V22.5 Fix: Keep minStepUV strictly collinear with anisotropic sliceUVSpan at 200%/300%/75% scaling!
+        float  spanLen     = length(sliceUVSpan);
+        float  minStepLen  = length(float2(omega.x * v_halfSize.z, -omega.y * v_halfSize.w) * 1.4);
+        float2 minStepUV   = (spanLen > 1e-5) ? (sliceUVSpan * (minStepLen / spanLen))
+                                              : (float2(omega.x, -omega.y) * (v_halfSize.zw * 1.4));
 
         // Construct slice plane tangent & projected normal (Jimenez 2016 / XeGTAO / Therrien 2023)
         float3 dirVec       = float3(omega.x, omega.y, 0.0);
@@ -187,7 +193,10 @@ void CS_XeGTAO_VBGI_Main(uint3 dtid : SV_DispatchThreadID) {
         float  nAngle       = atan2(dot(projNorm, sliceTangent), dot(projNorm, V)); // exact signed angle in [-pi/2, pi/2]
 
         // 32-BIT FINITE-THICKNESS VISIBILITY BITMASK (Therrien, Levesque & Gilet 2023)!
+        // V24.1: Separate 22m GI bounce bitmask from local smoothly-tapered physical AO (aoBitmask + aoOccSum)!
         uint   bitmask   = 0u;
+        uint   aoBitmask = 0u;
+        float  aoOccSum  = 0.0;
         float3 sliceGI   = 0.0;
 
         [unroll]
@@ -266,14 +275,28 @@ void CS_XeGTAO_VBGI_Main(uint3 dtid : SV_DispatchThreadID) {
                     }
                     bitmask |= sampleBits;
                 }
+
+                // V24.1 Smooth Distance + UV-Radius + Screen-Border Tapered Physical AO (ZERO sharp box/ring cutoff!)
+                float aoDistAtt = 1.0 - smoothstep(aoRadius * 0.28, aoRadius, dLen);
+                if (aoDistAtt > 0.005) {
+                    uint newAOBits = sampleBits & ~aoBitmask;
+                    if (newAOBits != 0u) {
+                        float  aoSecW    = float(countbits(newAOBits)) * (1.0 / 32.0);
+                        float  aoUvFade  = 1.0 - smoothstep(0.66, 1.0, tFrac);
+                        float2 sEdge     = min(sUV, 1.0 - sUV);
+                        float  aoScrFade = smoothstep(0.002, 0.055, min(sEdge.x, sEdge.y));
+                        aoOccSum  += aoSecW * aoDistAtt * aoUvFade * aoScrFade;
+                        aoBitmask |= sampleBits;
+                    }
+                }
             }
         }
 
-        // Exact Finite-Thickness Sky Visibility from 32-bit bitmask
-        float vis = 1.0 - float(countbits(bitmask)) * (1.0 / 32.0);
+        // Exact Smoothly-Tapered Finite-Thickness Sky Visibility (zero uvMaxR / screen-edge shadow cliff!)
+        float vis = saturate(1.0 - aoOccSum);
 
-        // Exact Directional Bent Normal: integrate open (unoccluded) sectors ~bitmask across the 32-sector slice!
-        uint   openMask = ~bitmask;
+        // Exact Directional Bent Normal integrated over local open hemisphere ~aoBitmask!
+        uint   openMask = ~aoBitmask;
         float2 bent2D   = float2(0.0, 0.0);
         // Fast 8-group coarse integration of the 32-bit open mask (4 bits per bucket = 4x faster, visually identical!)
         [unroll]

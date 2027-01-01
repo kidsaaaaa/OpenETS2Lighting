@@ -29,9 +29,9 @@ float4 main(PSIn i) : SV_Target {
     float pSunScatter = hasOL ? ol_p4.y : 0.65;
     float pSplitPos   = hasOL ? ol_p4.w : 0.0;
 
-    // Live Split-Screen Left Side = 100% Exact Vanilla ETS2 Fog!
+    // Live Split-Screen Left Side = 100% Exact Vanilla ETS2 Fog (skip <=1024x1024 mirrors!)
     float normX = i.uv0.x / max(cb0[1].z, 1e-5);
-    bool isVanillaSplit = (pSplitPos > 0.01 && cb0[1].x >= 1024.0 && normX < pSplitPos);
+    bool isVanillaSplit = (pSplitPos > 0.01 && (cb0[1].x > 1024.0 || cb0[1].y > 1024.0) && normX < pSplitPos);
 
     // Exact Prism3D checkerboard/depth reconstruction matching ps_99d7c8e7.asm
     float2 gbufScale = (1.0 / cb0[1].zw) * cb0[1].xy;
@@ -60,21 +60,27 @@ float4 main(PSIn i) : SV_Target {
     float dist = length(viewPos);
     float3 viewDir = viewPos / max(dist, 1e-5);
 
-    // V17 Real-Camera Airy Neutral-Silver Atmospheric Perspective (matches Weather 3.x / Iceland / Alpine mist!)
-    float fogMul = isVanillaSplit ? 1.0 : clamp(pFogClear * 0.86, 0.14, 1.35);
+    // V25.2 True Heavy-Fog Fidelity:
+    // Clear/sunny mild haze stays crisp (~0.65x), while genuine heavy fog weather (cb0[4].x >= 0.00035..0.00120)
+    // smoothly restores 1.00x authentic thick mist AND pure neutral fog color (zero cold-blue/bright-boost fog washout!).
+    float heavyFog = smoothstep(0.00035, 0.00120, cb0[4].x);
+    float clearMul = clamp(pFogClear, 0.35, 1.25);
+    float fogMul   = isVanillaSplit ? 1.0 : lerp(clearMul, 1.0, heavyFog);
     float opticalDepth = max(dist - cb0[4].w, 0.0) * cb0[4].x * heightFactor * fogMul;
     float transmittance = min(exp2(-opticalDepth), 1.0);
 
     float sunCos = saturate(dot(viewDir, cb0[7].xyz));
     float mieBroad = sunCos * sunCos;
+    float3 vanillaFogCol = lerp(cb0[5].xyz, cb0[6].xyz, mieBroad);
     if (isVanillaSplit) {
-        return float4(lerp(cb0[5].xyz, cb0[6].xyz, mieBroad), transmittance);
+        return float4(vanillaFogCol, transmittance);
     }
     float mieCore  = mieBroad * mieBroad * mieBroad;
 
-    float3 rayleighFog = cb0[5].xyz * float3(0.95, 1.00, 1.08);
-    float3 mieSunFog   = cb0[6].xyz * lerp(float3(1.02, 1.02, 1.00), float3(1.12, 1.05, 0.94), saturate(pSunScatter));
-    float3 fogColor    = lerp(rayleighFog, mieSunFog, saturate(mieBroad * 0.58 + mieCore * 0.65 * pSunScatter));
+    float3 rayleighFog = cb0[5].xyz * float3(0.96, 1.00, 1.05);
+    float3 mieSunFog   = cb0[6].xyz * lerp(float3(1.01, 1.01, 1.00), float3(1.08, 1.03, 0.96), saturate(pSunScatter));
+    float3 clearFogCol = lerp(rayleighFog, mieSunFog, saturate(mieBroad * 0.58 + mieCore * 0.65 * pSunScatter));
+    float3 fogColor    = lerp(clearFogCol, vanillaFogCol, heavyFog);
 
     return float4(max(fogColor, 0.0), transmittance);
 }

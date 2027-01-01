@@ -31,10 +31,10 @@ void* pShowCursorTarget = nullptr;
 void* pGetRawInputDataTarget = nullptr;
 void* pPeekMessageWTarget = nullptr;
 
-bool IsToggleMenuKey(WPARAM wParam, bool jrdevoCoop) {
-    // V21.4 JRDevo DLAA/DLSS Coexistence: when JRDevo dinput8.dll is present, yield VK_INSERT to JRDevo's
-    // double-Insert bug-report hotkey and use F11 / Home cleanly for OpenETS2Lighting!
+bool IsToggleMenuKey(WPARAM wParam, bool jrdevoCoop, int customKey) {
+    // V22.5: Always support Home/F11 + honor user's configured cfg.toggleMenuKey (yielding VK_INSERT when JRDevo is active)
     if (wParam == VK_HOME || wParam == VK_F11) return true;
+    if (customKey > 0 && (WPARAM)customKey == wParam && !(jrdevoCoop && wParam == VK_INSERT)) return true;
     return (!jrdevoCoop && wParam == VK_INSERT);
 }
 
@@ -57,7 +57,7 @@ bool IsMouseOrKeyBlockMsg(UINT msg, WPARAM wParam) {
     }
 }
 
-bool ShouldQueueForImGui(UINT msg, WPARAM wParam, bool jrdevoCoop) {
+bool ShouldQueueForImGui(UINT msg, WPARAM wParam, bool jrdevoCoop, int customKey) {
     // Mouse position & left/right/middle buttons are driven cleanly on the render thread via
     // GetCursorPos + GetAsyncKeyState (single source of truth -> ZERO SetCapture / double-click / reopen lockups!).
     // Queue ONLY wheel scroll and keyboard/text events (and NEVER queue menu toggle keys!).
@@ -68,7 +68,7 @@ bool ShouldQueueForImGui(UINT msg, WPARAM wParam, bool jrdevoCoop) {
         return true;
     case WM_KEYDOWN:
     case WM_KEYUP:
-        return !IsToggleMenuKey(wParam, jrdevoCoop);
+        return !IsToggleMenuKey(wParam, jrdevoCoop, customKey);
     default:
         return false;
     }
@@ -145,11 +145,15 @@ bool OverlayUI::Init(HWND hwnd, ID3D11Device* device, ID3D11DeviceContext* ctx, 
 
     if (!ImGui_ImplWin32_Init(hwnd)) {
         Logger::Error("OverlayUI: ImGui_ImplWin32_Init failed.");
+        ImGui::DestroyContext();
+        s_instance = nullptr;
         return false;
     }
     if (!ImGui_ImplDX11_Init(device, ctx)) {
         Logger::Error("OverlayUI: ImGui_ImplDX11_Init failed.");
         ImGui_ImplWin32_Shutdown();
+        ImGui::DestroyContext();
+        s_instance = nullptr;
         return false;
     }
 
@@ -332,9 +336,10 @@ BOOL WINAPI OverlayUI::hkPeekMessageW(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin
     // Cleanly toggle menu on Home/F11 (and Insert when JRDevo is not loaded) KEYDOWN, swallowing KEYDOWN & KEYUP!
     // Never touch ImGui::GetIO() from this window thread!
     const bool jrCoop = self->m_jrdevoCoop.load();
+    const int customKey = self->m_customToggleKey.load();
     if ((lpMsg->message == WM_KEYDOWN || lpMsg->message == WM_SYSKEYDOWN ||
          lpMsg->message == WM_KEYUP   || lpMsg->message == WM_SYSKEYUP) &&
-        IsToggleMenuKey(lpMsg->wParam, jrCoop)) {
+        IsToggleMenuKey(lpMsg->wParam, jrCoop, customKey)) {
         if ((lpMsg->message == WM_KEYDOWN || lpMsg->message == WM_SYSKEYDOWN) &&
             ((lpMsg->lParam & (1L << 30)) == 0)) {
             bool next = !self->m_visible.load();
@@ -353,7 +358,7 @@ BOOL WINAPI OverlayUI::hkPeekMessageW(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin
             return res;
         }
         if (IsMouseOrKeyBlockMsg(lpMsg->message, lpMsg->wParam)) {
-            if (ShouldQueueForImGui(lpMsg->message, lpMsg->wParam, jrCoop)) {
+            if (ShouldQueueForImGui(lpMsg->message, lpMsg->wParam, jrCoop, customKey)) {
                 self->EnqueueInputMsg(lpMsg->message, lpMsg->wParam, lpMsg->lParam);
             }
             lpMsg->message = WM_NULL;
@@ -385,7 +390,8 @@ LRESULT CALLBACK OverlayUI::HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
         }
         // Fallback hotkey path if app uses GetMessageW instead of PeekMessageW
         const bool jrCoopW = self->m_jrdevoCoop.load();
-        if (!oPeekMessageW && (msg == WM_KEYDOWN || msg == WM_KEYUP) && IsToggleMenuKey(wParam, jrCoopW)) {
+        const int customKeyW = self->m_customToggleKey.load();
+        if (!oPeekMessageW && (msg == WM_KEYDOWN || msg == WM_KEYUP) && IsToggleMenuKey(wParam, jrCoopW, customKeyW)) {
             if (msg == WM_KEYDOWN && ((lParam & (1L << 30)) == 0)) {
                 bool next = !self->m_visible.load();
                 if (next) self->m_needResetOnOpen.store(true);
@@ -404,7 +410,7 @@ LRESULT CALLBACK OverlayUI::HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                 return 0;
             }
             if (IsMouseOrKeyBlockMsg(msg, wParam)) {
-                if (ShouldQueueForImGui(msg, wParam, jrCoopW)) {
+                if (ShouldQueueForImGui(msg, wParam, jrCoopW, customKeyW)) {
                     self->EnqueueInputMsg(msg, wParam, lParam);
                 }
                 return 0;
@@ -417,6 +423,33 @@ LRESULT CALLBACK OverlayUI::HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+void OverlayUI::RenderCaptureBanner(ID3D11DeviceContext* ctx,
+                                    ID3D11RenderTargetView* backbufferRTV,
+                                    const WeatherCapture& weatherCap) {
+    if (!m_initialized || !ctx || !backbufferRTV || !weatherCap.IsActive()) return;
+    ImGui::GetIO().MouseDrawCursor = false;
+    ImGui_ImplDX11_NewFrame();
+    ImGui_ImplWin32_NewFrame();
+    ImGui::NewFrame();
+
+    ImGuiIO& io = ImGui::GetIO();
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, 22.0f), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
+    ImGui::SetNextWindowBgAlpha(0.78f);
+    ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                             ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove |
+                             ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoInputs;
+    if (ImGui::Begin("##WeatherCapBanner", nullptr, flags)) {
+        ImGui::TextColored(ImVec4(0.35f, 0.96f, 0.65f, 1.0f),
+                           "全天候自动截图进行中: %s   (按 Esc 随时取消)",
+                           weatherCap.GetProgressText().c_str());
+    }
+    ImGui::End();
+
+    ImGui::Render();
+    ctx->OMSetRenderTargets(1, &backbufferRTV, nullptr);
+    ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+}
+
 void OverlayUI::Render(ID3D11Device* device,
                        ID3D11DeviceContext* ctx,
                        ID3D11RenderTargetView* backbufferRTV,
@@ -426,8 +459,12 @@ void OverlayUI::Render(ID3D11Device* device,
                        DlssEngine& dlss,
                        DxrEngine& dxr,
                        RenderPipeline& pipeline,
+                       WeatherCapture& weatherCap,
                        float fps) {
     if (!m_initialized || !m_visible.load() || !ctx || !backbufferRTV) return;
+    if (cfg.toggleMenuKey > 0) {
+        m_customToggleKey.store(cfg.toggleMenuKey);
+    }
 
     ImGuiIO& io = ImGui::GetIO();
 
@@ -518,8 +555,8 @@ void OverlayUI::Render(ID3D11Device* device,
     bool windowOpen = true;
     const bool jrCoopUI = m_jrdevoCoop.load();
     const char* winTitle = jrCoopUI
-        ? "OpenETS2Lighting V22.4 光影+DLSS4+自研TAA  [F11/Home: 隐藏 | F9: 重载 | F10: 对比]###MainWin"
-        : "OpenETS2Lighting V22.4 光影+DLSS4+自研TAA  [F11/Home/Insert: 隐藏 | End: 切AA/超分 | F10: 对比]###MainWin";
+        ? "OpenETS2Lighting V25.4 OKLab商业级色彩科学+隧道无缝续接  [F11/Home: 隐藏 | F7: 全天候截图 | F10: 对比]###MainWin"
+        : "OpenETS2Lighting V25.4 OKLab商业级色彩科学+隧道无缝续接  [F11/Home/Insert: 隐藏 | F7: 全天候截图 | End: 切AA | F10: 对比]###MainWin";
     if (ImGui::Begin(winTitle, &windowOpen)) {
         if (jrCoopUI) {
             ImGui::TextColored(ImVec4(1.00f, 0.72f, 0.25f, 1.0f),
@@ -554,12 +591,13 @@ void OverlayUI::Render(ID3D11Device* device,
         if (cfg.enabled && cfg.enableStage3GI && stage3.RanThisFrame()) {
             const char* tierTag = (cfg.s3PerfTier == 0) ? "极致" : (cfg.s3PerfTier == 1 ? "均衡提帧" : "电竞流畅");
             ImGui::TextColored(stage3.IsFrustumValid() ? ImVec4(0.25f, 1.00f, 0.68f, 1.0f) : ImVec4(1.00f, 0.35f, 0.35f, 1.0f),
-                               "V22.4 单DLL融合引擎 (档位=%s | P2.5=%zu | Tony=%s | UE5=%s | 大地锁=%s)",
+                               "V24.0 PBR引擎 (档位=%s | 实影t10=%s 日照=%.0f%% 积水=%.0f%% | PBR-IBL=%s | 逐物MV=%d/%d)",
                                tierTag,
-                               cfg.enableP2GbufferMaterials ? tracker.GetP2GbufferCount() : 0u,
-                               (cfg.s2UseTonyMcMapface && stage3.IsV19TonyReady()) ? "48^3" : "AgX",
-                               (cfg.s3UseUE5Atmo && stage3.IsV19UE5Ready()) ? "4-LUT" : "关",
-                               stage3.HasCapturedCamPosCB() ? "已锁" : "旋锁");
+                               stage3.HasCapturedLightDiffThisFrame() ? "已锁" : "回退",
+                               stage3.GetLiveSunFraction() * 100.0f,
+                               stage3.GetLiveWetDeposit() * 100.0f,
+                               (cfg.s3UsePbrIBL && stage3.IsV24PbrIblReady()) ? "5级GGX" : "关",
+                               dlss.GetLastDynMatches(), dlss.GetLastDynCount());
         } else if (cfg.enabled && cfg.enableShaderOverrides && ovCount > 0) {
             ImGui::TextColored(ImVec4(0.45f, 0.90f, 0.95f, 1.0f),
                                "阶段二 原生光照已激活 (%zu 个着色器) | ReSTIR SSPT 等待主场景 G-Buffer...", ovCount);
@@ -579,15 +617,20 @@ void OverlayUI::Render(ID3D11Device* device,
             if (stage3.RanPreAAPrevFrame() && cfg.dlssMode > 0) {
                 ImGui::TextColored(ImVec4(1.00f, 0.48f, 0.25f, 1.0f),
                                    "提示: 检测到游戏自带 TAA 已开启！请将游戏【抗锯齿】设为【禁用】以解锁内置 DLSS/自研TAA 完整清晰度与帧数！");
+            } else if (dlss.RanThisFrame() && dlss.RanSsaaThisFrame()) {
+                ImGui::TextColored(ImVec4(0.28f, 0.96f, 1.00f, 1.0f),
+                                   "Karis SSAA + 6-DOF TAA 超采样已自动接管: %ux%u -> %ux%u (静态路锁%d/世界%d/车内%d | 彻底消除300%%/200%%锯齿!)",
+                                   dlss.GetRenderW(), dlss.GetRenderH(), dlss.GetOutW(), dlss.GetOutH(),
+                                   dlss.GetLastStaticMatches(), dlss.GetLastWorldMatches(), dlss.GetLastCabinMatches());
             } else if (dlss.RanThisFrame() && dlss.IsUpscaling()) {
                 double savePct = 100.0 * (1.0 - ((double)dlss.GetRenderW() * (double)dlss.GetRenderH()) /
                                                 std::max(1.0, (double)dlss.GetOutW() * (double)dlss.GetOutH()));
                 ImGui::TextColored(ImVec4(0.28f, 1.00f, 0.55f, 1.0f),
-                                   "%s已生效: %ux%u -> %ux%u (像素 -%.0f%% | %s | 6DOF-MV锁定: 世界%d/车内%d)",
+                                   "%s已生效: %ux%u -> %ux%u (像素 -%.0f%% | %s | 6DOF-MV锁定: 静路%d/世界%d/车内%d)",
                                    dlss.RanTaaThisFrame() ? "自研 6-DOF TAAU 超分" : "NVIDIA DLSS 超分",
                                    dlss.GetRenderW(), dlss.GetRenderH(), dlss.GetOutW(), dlss.GetOutH(),
                                    savePct, dlss.GetPresetName(),
-                                   dlss.GetLastWorldMatches(), dlss.GetLastCabinMatches());
+                                   dlss.GetLastStaticMatches(), dlss.GetLastWorldMatches(), dlss.GetLastCabinMatches());
                 if (dlss.IsAnisotropic1DScale()) {
                     ImGui::TextColored(ImVec4(1.00f, 0.78f, 0.25f, 1.0f),
                                        "提帧提示: 游戏内75%%仅缩宽度(%ux%u，像素仅少%.0f%%)！把 config.cfg 改为 r_scale_x 0.67 + r_scale_y 0.67 可像素直降55%%暴涨帧数！",
@@ -595,10 +638,10 @@ void OverlayUI::Render(ID3D11Device* device,
                 }
             } else if (dlss.RanThisFrame() && !dlss.IsUpscaling()) {
                 ImGui::TextColored(ImVec4(0.38f, 0.96f, 0.80f, 1.0f),
-                                   "当前 100%% %s (%ux%u | 6DOF-MV锁定: 世界%d/车内%d)%s",
+                                   "当前 100%% %s (%ux%u | 6DOF-MV锁定: 静路%d/世界%d/车内%d)%s",
                                    dlss.RanTaaThisFrame() ? "自研 6-DOF TAA (~0.4ms极速无损)" : "NVIDIA DLAA",
                                    dlss.GetRenderW(), dlss.GetRenderH(),
-                                   dlss.GetLastWorldMatches(), dlss.GetLastCabinMatches(),
+                                   dlss.GetLastStaticMatches(), dlss.GetLastWorldMatches(), dlss.GetLastCabinMatches(),
                                    dlss.RanTaaThisFrame() ? "" : " — 如需大幅提帧，请改 config.cfg r_scale_x/y=0.67 或切到自研TAA!");
             } else if (cfg.dlssMode > 0) {
                 ImGui::TextColored(ImVec4(0.70f, 0.88f, 1.00f, 1.0f),
@@ -692,7 +735,9 @@ void OverlayUI::Render(ID3D11Device* device,
                         ImGui::SliderFloat("自研 TAA 时域稳定度 (越低越防拖影 / 越高越稳细电线)", &cfg.taaStability, 0.50f, 0.95f, "%.2f");
                     }
                     ImGui::SliderFloat("AMD RCAS 防振铃锐化 (弥补抗锯齿/超分清晰度)", &cfg.dlssSharpness, 0.00f, 1.00f, "%.2f");
+                    ImGui::SliderFloat("边缘遮蔽保护 (Sharpen Edges，防远景树梢/电线白边)", &cfg.dlssEdgeProtect, 0.00f, 1.00f, "%.2f");
                     ImGui::SliderFloat("移动 AI 车辆防拖影掩码 (Reactive Bias)", &cfg.dlssReactiveBias, 0.00f, 1.00f, "%.2f");
+                    ImGui::TextDisabled("画质建议: 游戏内【抗锯齿】设禁用，config.cfg 设 g_rain_reflection 3 / g_reflection 3 效果最佳");
                 }
                 const char* perfTiers[] = {
                     "0: 极致画质 (V21.4 全量2级A-Trous+双轴SSR，适合追求极限画质)",
@@ -702,7 +747,8 @@ void OverlayUI::Render(ID3D11Device* device,
                 ImGui::Combo("Stage-3 光影性能档位", &cfg.s3PerfTier, perfTiers, 3);
                 ImGui::Separator();
 
-                ImGui::TextColored(ImVec4(0.28f, 1.00f, 0.68f, 1.0f), "【V19 三大开源 AAA 实时渲染新技术 (纯 DX11 Compute Shader + 3D LUT)】");
+                ImGui::TextColored(ImVec4(0.28f, 1.00f, 0.68f, 1.0f), "【V24 四大开源 AAA 实时渲染核心 (纯 DX11 Compute Shader + 3D LUT)】");
+                ImGui::Checkbox("V24 Split-Sum PBR 预滤波环境球 (5级GGX高光+辐照度+BRDF，车漆/镀铬零噪点)", &cfg.s3UsePbrIBL);
                 ImGui::Checkbox("Tony McMapface 48^3 3D LUT 实拍色调映射 (MIT, 关=电影AgX对比)", &cfg.s2UseTonyMcMapface);
                 ImGui::Checkbox("UE5 Hillaire 2020 物理大气 4-LUT + 32^3 3D 体积空气透视 (MIT)", &cfg.s3UseUE5Atmo);
                 ImGui::Checkbox("Intel XeGTAO 弯曲法线 + Therrien 2023 32位有限厚度位掩码 GI (MIT CS)", &cfg.s3UseVBGI);
@@ -726,11 +772,13 @@ void OverlayUI::Render(ID3D11Device* device,
                 ImGui::SliderFloat("Hi-Z 光线追踪距离 (米)", &cfg.s3SSGIRadius, 4.0f, 36.0f, "%.1f m");
                 ImGui::SliderFloat("SVGF 实时 GGX 车漆/水面反射", &cfg.s3SSRIntensity, 0.00f, 2.50f, "%.2f");
                 ImGui::SliderFloat("干燥柏油路面微光泽", &cfg.s3SSRRoadGloss, 0.00f, 1.50f, "%.2f");
-                ImGui::SliderFloat("驾驶室内饰自然天光补光与皮革质感", &cfg.s3CabinLight, 0.00f, 2.00f, "%.2f");
+                ImGui::SliderFloat("驾驶室内饰皮革雕刻与天光柔箱", &cfg.s3CabinLight, 0.00f, 2.00f, "%.2f");
+                ImGui::SliderFloat("驾驶室独立亮度 (Lighting Interior，与室外解耦)", &cfg.s3CabinExposure, 0.50f, 2.20f, "%.2f");
+                ImGui::SliderFloat("后视镜独立亮度平衡 (Mirror Balance)", &cfg.s2MirrorBalance, 0.70f, 1.30f, "%.2f");
                 ImGui::SliderFloat("夜间车灯/霓虹灯实时 SSPT 弹射", &cfg.s3NightBounce, 0.00f, 2.50f, "%.2f");
                 ImGui::SliderFloat("光学镜头车灯/阳光晕光 (Halation)", &cfg.s3OpticalGlare, 0.00f, 1.50f, "%.2f");
                 const char* s3Dbg[] = {
-                    "0: 最终融合画面 (V19 Tony3D + UE5 4-LUT + XeGTAO 弯曲法线 + VBGI)",
+                    "0: 最终融合画面 (V24 Split-Sum PBR + Tony3D + UE5 4-LUT + XeGTAO)",
                     "1: 仅看 32位 Visibility Bitmask 多反弹间接光 (VBGI)",
                     "2: 仅看 SVGF 时域 GGX 镜面与 2.55x 湿路倒影",
                     "3: 仅看有限厚度天光可见度 / XeGTAO",
@@ -739,9 +787,10 @@ void OverlayUI::Render(ID3D11Device* device,
                     "6: SVGF 时域收敛热力图 (红=运动重置 | 蓝=深度收敛)",
                     "7: 地形流动云影透视图 (验证360度转视角零漂移)",
                     "8: [V19] Intel XeGTAO 3D 弯曲法线 (Bent Normals) 透视",
-                    "9: [V19] UE5 Hillaire 32^3 3D 物理大气空气透视体积表"
+                    "9: [V19] UE5 Hillaire 32^3 3D 物理大气空气透视体积表",
+                    "10: [V24] Split-Sum PBR 预滤波 5 级 GGX 环境球透视"
                 };
-                ImGui::Combo("V19 AAA 渲染管线透视检查", &cfg.s3DebugView, s3Dbg, 10);
+                ImGui::Combo("V24 AAA 渲染管线透视检查", &cfg.s3DebugView, s3Dbg, 11);
 
                 ImGui::Separator();
                 ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.0f, 1.0f), "【V17 Weather 3.x 真实天空保留、雨雾山脉空气透视与流动云影】");
@@ -773,12 +822,27 @@ void OverlayUI::Render(ID3D11Device* device,
                 ImGui::SliderFloat("雨天湿路面深色吸光", &cfg.s2WetRoadDarken, 0.00f, 1.60f, "%.2f");
 
                 ImGui::Separator();
-                ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.0f, 1.0f), "【HDR 曝光、云层防过曝与电影 AgX 调色】");
-                ImGui::SliderFloat("HDR 全局曝光倍率", &cfg.s2Exposure, 0.45f, 1.80f, "%.2f");
+                ImGui::TextColored(ImVec4(0.55f, 0.92f, 1.0f, 1.0f), "【V25.3 商业级 OKLab 感知色彩科学 + 局部微反差清晰度】");
+                const char* colorProfNames[] = {
+                    "0: 欧洲写实电影 (Euro Realism 默认 - 平衡写实+深翠自然林)",
+                    "1: 纯净相机直出 (Pure Neutral - 亮通透暗部/6500K零染色)",
+                    "2: 黄金胶片质感 (Golden Cinema - Kodak暖金高光+深青冷影)",
+                    "3: 北欧冷峻电影 (Nordic Cool - 凛冽钢蓝氛围+高对比红尾灯)"
+                };
+                ImGui::Combo("色彩科学风格 (OKLab Profile)", &cfg.s2ColorProfile, colorProfNames, 4);
+                ImGui::SliderFloat("局部微反差清晰度 (Local Clarity，零白边)", &cfg.s2Clarity, 0.00f, 1.00f, "%.2f");
+                ImGui::SliderFloat("HDR 白昼全局曝光倍率", &cfg.s2Exposure, 0.45f, 1.80f, "%.2f");
+                ImGui::SliderFloat("独立夜间曝光倍率 (NightExp，零影响白昼)", &cfg.s2NightExposure, 0.50f, 2.00f, "%.2f");
                 ImGui::SliderFloat("云层防过曝肩部压缩", &cfg.s2HighlightShoulder, 4.0f, 50.0f, "%.1f");
                 ImGui::SliderFloat("原生 HDR 泛光强度 (Bloom)", &cfg.s2BloomScale, 0.00f, 1.50f, "%.2f");
                 ImGui::SliderFloat("电影反差力度 (Contrast)", &cfg.s2Contrast, 0.85f, 1.50f, "%.2f");
-                ImGui::SliderFloat("自然色彩饱和度", &cfg.s2Saturation, 0.50f, 1.60f, "%.2f");
+                ImGui::SliderFloat("动态中灰微反差 (Dynamic Contrast)", &cfg.s2DynamicContrast, 0.00f, 1.00f, "%.2f");
+                ImGui::SliderFloat("暗部黑位锚点 (Blacks，夜景防压死)", &cfg.s2BlackPoint, 0.00f, 1.00f, "%.2f");
+                ImGui::SliderFloat("阴影提拉/加深 (Shadows)", &cfg.s2Shadows, -0.50f, 0.50f, "%.2f");
+                ImGui::SliderFloat("高光压制/提亮 (Highlights)", &cfg.s2Highlights, -0.50f, 0.50f, "%.2f");
+                ImGui::SliderFloat("白色色阶通透度 (Whites)", &cfg.s2Whites, -0.50f, 0.50f, "%.2f");
+                ImGui::SliderFloat("自然鲜艳度 (Vibrance，护植被防过爆)", &cfg.s2Vibrance, 0.50f, 1.50f, "%.2f");
+                ImGui::SliderFloat("全局色彩饱和度 (Saturation)", &cfg.s2Saturation, 0.50f, 1.60f, "%.2f");
                 ImGui::SliderFloat("色温 (冷蓝 <-> 暖阳)", &cfg.s2Temperature, -0.40f, 0.40f, "%.2f");
                 ImGui::SliderFloat("色调 (偏绿 <-> 偏洋红)", &cfg.s2Tint, -0.30f, 0.30f, "%.2f");
                 ImGui::Checkbox("AMD FidelityFX CAS 清晰锐化", &cfg.enableCAS);
@@ -808,8 +872,12 @@ void OverlayUI::Render(ID3D11Device* device,
                     ImGui::Checkbox("自动曝光适应 (Auto Exposure)", &cfg.enableAutoExposure);
                     ImGui::SliderFloat("曝光补偿 (EV)", &cfg.exposureBias, -1.5f, 1.5f, "%.2f");
                     if (cfg.enableAutoExposure) {
-                        ImGui::SliderFloat("最小曝光下限", &cfg.autoExposureMin, 0.1f, 1.5f, "%.2f");
-                        ImGui::SliderFloat("最大曝光上限", &cfg.autoExposureMax, 1.0f, 4.0f, "%.2f");
+                        if (ImGui::SliderFloat("最小曝光下限", &cfg.autoExposureMin, 0.1f, 1.5f, "%.2f")) {
+                            if (cfg.autoExposureMax < cfg.autoExposureMin) cfg.autoExposureMax = cfg.autoExposureMin;
+                        }
+                        if (ImGui::SliderFloat("最大曝光上限", &cfg.autoExposureMax, 1.0f, 4.0f, "%.2f")) {
+                            if (cfg.autoExposureMin > cfg.autoExposureMax) cfg.autoExposureMin = cfg.autoExposureMax;
+                        }
                         ImGui::SliderFloat("曝光适应速度", &cfg.autoExposureSpeed, 0.2f, 5.0f, "%.2f");
                     }
                     ImGui::SliderFloat("后期对比度", &cfg.contrast, 0.7f, 1.4f, "%.2f");
@@ -881,6 +949,75 @@ void OverlayUI::Render(ID3D11Device* device,
                     }
                 }
                 ImGui::EndChild();
+                ImGui::EndTabItem();
+            }
+
+            // =====================================================================
+            // 标签页 5: 一键全天候原版对比截图 (自动切换时间/天气 + 拼图 + 报告)
+            // =====================================================================
+            if (ImGui::BeginTabItem("全天候一键截图")) {
+                ImGui::TextWrapped("自动按顺序切换游戏时间与天气，分别截取【原版画质 (F10关)】与【V25.4光影 (F10开)】，自动生成左原版/右光影高清对比图、6~10场景总览拼图 (SUMMARY_CONTACT_SHEET.jpg) 以及像素亮度/帧率体检报告 (report.txt)。");
+                ImGui::Separator();
+
+                ImGui::TextColored(weatherCap.IsConsoleReady() ? ImVec4(0.30f, 0.96f, 0.58f, 1.0f)
+                                                               : ImVec4(1.00f, 0.68f, 0.25f, 1.0f),
+                                   "控制台检测: %s", weatherCap.GetConfigCheckNote().c_str());
+                ImGui::SameLine();
+                if (ImGui::SmallButton("重新检测")) {
+                    weatherCap.RefreshConsoleConfigStatus();
+                }
+                if (!weatherCap.IsConsoleReady()) {
+                    ImGui::TextColored(ImVec4(1.0f, 0.80f, 0.45f, 1.0f),
+                                       "提示: 若要自动切天气，请在 文档\\Euro Truck Simulator 2\\config.cfg 中设置 g_developer \"1\" 与 g_console \"1\" 并重启游戏；下方【仅拍当前画面】无需控制台即可直接使用。");
+                }
+                ImGui::Separator();
+
+                ImGui::Checkbox("同时截取原版画质对比 (生成左原版 / 右光影拼图)", &m_capIncludeVanilla);
+                ImGui::Checkbox("保留原版与光影原分辨率单图 (_MOD.jpg + _VANILLA.jpg)", &m_capSaveSingles);
+                ImGui::SliderFloat("切换天气后等待稳定时间", &m_capSettleWeatherSec, 1.0f, 5.0f, "%.1f 秒");
+                ImGui::SliderFloat("切换原版对比等待时间", &m_capSettleVanSec, 0.4f, 2.5f, "%.2f 秒");
+                ImGui::TextDisabled("按真实秒数计时 (高帧率也不会抢拍)，雨天会自动额外确认雨势切换到位；按 Esc 可随时中止。");
+                ImGui::Separator();
+
+                if (ImGui::Button("一键截取 6 组全天候对比 (推荐，约25秒) [F7]", ImVec2(-1, 34))) {
+                    weatherCap.StartSuite(CaptureSuiteMode::Quick6, cfg, true,
+                                          m_capIncludeVanilla, m_capSaveSingles, m_capSettleWeatherSec, m_capSettleVanSec);
+                }
+                ImGui::TextDisabled("包含: 正午晴天(12:00) / 白天暴雨(12:00) / 清晨逆光(06:30) / 黄昏日落(18:30) / 阴雨黄昏(19:30) / 午夜雨夜(23:30)");
+
+                if (ImGui::Button("一键截取 10 组深度全天候对比 (约45秒)", ImVec2(-1, 30))) {
+                    weatherCap.StartSuite(CaptureSuiteMode::Full10, cfg, true,
+                                          m_capIncludeVanilla, m_capSaveSingles, m_capSettleWeatherSec, m_capSettleVanSec);
+                }
+                ImGui::TextDisabled("额外增加: 上午晴天(09:00) / 午后强光(15:30) / 清晨小雨(06:30) / 午夜晴夜(23:30)");
+
+                if (ImGui::Button("仅拍当前画面 原版 vs 光影 即刻对比 (无需控制台，约1.5秒)", ImVec2(-1, 30))) {
+                    weatherCap.StartSuite(CaptureSuiteMode::CurrentOnly, cfg, true,
+                                          true, m_capSaveSingles, 0.6f, m_capSettleVanSec);
+                }
+                ImGui::TextDisabled("适合驾驶室内饰、隧道、货场、后视镜等当前角度直接拍对比图!");
+
+                if (!weatherCap.GetLastResultText().empty()) {
+                    ImGui::Separator();
+                    ImGui::TextColored(ImVec4(0.35f, 0.98f, 0.65f, 1.0f), "%s", weatherCap.GetLastResultText().c_str());
+                }
+                if (!weatherCap.GetLastOutputDirUtf8().empty()) {
+                    ImGui::TextWrapped("输出目录: %s", weatherCap.GetLastOutputDirUtf8().c_str());
+                    if (ImGui::Button("复制截图目录路径")) {
+                        ImGui::SetClipboardText(weatherCap.GetLastOutputDirUtf8().c_str());
+                        m_statusToast = "已复制截图目录路径到剪贴板";
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("在资源管理器打开目录")) {
+                        std::wstring cmd = L"explorer.exe \"" + weatherCap.GetLastOutputDirW() + L"\"";
+                        STARTUPINFOW si{}; si.cb = sizeof(si);
+                        PROCESS_INFORMATION pi{};
+                        if (CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+                            CloseHandle(pi.hProcess);
+                            CloseHandle(pi.hThread);
+                        }
+                    }
+                }
                 ImGui::EndTabItem();
             }
 

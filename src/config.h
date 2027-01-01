@@ -20,6 +20,7 @@ enum class PresetMode : int {
 
 struct LightingConfig {
     // Master toggles
+    int  configVersion = 29; // V25.4.1 Brighter Cabin + 24h Cabin Exposure Migration Guard
     bool enabled = true;
     bool splitScreenCompare = false;
     float splitPosition = 0.5f;
@@ -92,47 +93,59 @@ struct LightingConfig {
     std::string injectBeforePSHash = ""; // e.g., HUD/UI shader hash captured via Inspector
     bool enableShaderOverrides = true;
 
-    // Stage-2 Real-Time Native Lighting Parameters (V17 Real-Dashcam / Sony FX6 + Weather 3.x Calibrated!)
-    float s2SunKeyBoost       = 2.15f;  // Crisp neutral 6000K European direct daylight key (0.70 .. 3.00)
-    float s2AmbientFill       = 0.66f;  // Airy neutral-cool sky shadow fill & readable dark truck paint (0.20 .. 1.30)
-    float s2SkyIBLStrength    = 0.90f;  // World-space directional sky hemisphere, highway sheen & clearcoat IBL (0.00 .. 1.00)
-    float s2AlbedoDepth       = 1.06f;  // Natural PBR albedo depth without darkening medium-grey asphalt (0.95 .. 1.50)
-    float s2ContactAO         = 1.28f;  // Heavy anchored under-vehicle & tire contact shadows (0.00 .. 2.00)
-    float s2SpecIBL           = 0.96f;  // Environmental specular IBL sheen on roads/metal (0.00 .. 2.00)
-    float s2Clearcoat         = 2.10f;  // Automotive liquid-metal dual-lobe clearcoat reflection on trucks/cars (0.30 .. 3.00)
-    float s2WetRoadDarken     = 1.18f;  // Rainy rough wet asphalt porosity darkening & coarse pebble contrast (0.00 .. 1.60)
-    float s2Exposure          = 1.16f;  // Crisp airy real-dashcam Linear HDR exposure without windshield blowout (0.45 .. 1.80)
-    float s2BloomScale        = 0.36f;  // Clean restrained optical HDR bloom (0.00 .. 1.50; zero milky haze!)
-    float s2HighlightShoulder = 44.0f;  // Wide Weather 3.x 8K cloud highlight headroom (4.0 .. 50.0)
-    float s2Contrast          = 1.05f;  // Authentic Sony FX6 / dashcam dynamic contrast (0.85 .. 1.50)
-    float s2Saturation        = 0.94f;  // Low-saturation documentary camera color truth (0.50 .. 1.60; kills game cartoony look!)
-    float s2Temperature       = -0.04f; // Crisp 6200K neutral-cool European daylight WB (-0.40 cool .. +0.40 warm)
+    // Stage-2 Real-Time Native Lighting Parameters (V25.0 Commercial OKLab Color Science + Filmic Dynamic Range!)
+    float s2SunKeyBoost       = 1.65f;  // Crisp European direct daylight key (0.70 .. 3.00)
+    float s2AmbientFill       = 0.42f;  // Deep grounded sunny shadow fill (0.20 .. 1.30; overcast auto-lifts to 0.94 via real t10!)
+    float s2SkyIBLStrength    = 0.88f;  // World-space directional sky hemisphere & clearcoat IBL (0.00 .. 1.00)
+    float s2AlbedoDepth       = 1.10f;  // Rich PBR albedo depth without darkening grey asphalt (0.95 .. 1.50)
+    float s2ContactAO         = 1.32f;  // Grounded under-vehicle & guardrail contact shadows (0.00 .. 2.00)
+    float s2SpecIBL           = 0.95f;  // Environmental specular IBL sheen on roads/metal (0.00 .. 2.00)
+    float s2Clearcoat         = 2.00f;  // Automotive dual-lobe clearcoat reflection on trucks/cars (0.30 .. 3.00)
+    float s2WetRoadDarken     = 1.05f;  // Unified wet asphalt porosity darkening (0.00 .. 1.60; harmonized with P2.5!)
+    float s2Exposure          = 1.00f;  // Grounded photographic Linear HDR exposure paired with V25.1 OKLab curve (0.45 .. 1.80)
+    float s2BloomScale        = 0.16f;  // Polarised-lens restrained HDR bloom (0.00 .. 1.50; zero milky veil!)
+    float s2HighlightShoulder = 34.0f;  // Pure luminous cloud highlight preservation (4.0 .. 50.0)
+    float s2Contrast          = 1.20f;  // True OKLab Filmic S-curve dynamic contrast (0.85 .. 1.50)
+    float s2Saturation        = 1.05f;  // True crisp camera color purity (0.50 .. 1.60)
+    float s2Temperature       = 0.00f;  // Pure neutral optical daylight WB (-0.40 cool .. +0.40 warm)
     float s2Tint              = 0.00f;  // White-balance tint (-0.30 green .. +0.30 magenta)
-    float s2FoliageNatural    = 0.88f;  // Muted earthy olive-moss grass & Nordic pine realism (0.00 .. 1.00)
+    float s2BlackPoint        = 0.44f;  // V25.1 OKLab shadow-toe black-point anchor (0.00 .. 1.00; zero night crush!)
+    float s2FoliageNatural    = 0.75f;  // Lush natural European forest olive-emerald calibration (0.00 .. 1.00)
+    // V24.0/V25.1 Complete OKLab 6-Band Photographic Grading + Local Clarity + Color Profiles
+    float s2Shadows           = 0.00f;  // Smooth mid-shadow lift/depth (-0.50 .. +0.50)
+    float s2Highlights        = 0.00f;  // Smooth highlight shoulder roll/punch (-0.50 .. +0.50)
+    float s2Whites            = 0.00f;  // Top white-point sparkle (-0.50 .. +0.50)
+    float s2Vibrance          = 1.10f;  // Perceptual OKLCh vibrance without clipping foliage/brake lights (0.50 .. 1.50)
+    float s2DynamicContrast   = 0.26f;  // Filmic midtone-to-highlight expansion (0.00 .. 1.00)
+    float s2NightExposure     = 1.02f;  // Independent nighttime exposure multiplier (0.50 .. 2.00; preserves moody dark night fog!)
+    float s2MirrorBalance     = 0.96f;  // Dedicated physical mirror brightness parity (0.70 .. 1.30)
+    float s2Clarity           = 0.42f;  // V25.0 Joint-Bilateral Linear HDR Local Micro-Contrast (0.00 .. 1.00; zero halos!)
+    int   s2ColorProfile      = 0;      // V25.0 OKLab Color Science Profile: 0=Euro Realism, 1=Pure Camera, 2=Golden Cinema
 
-    // 6. Stage-3 Pure DX11 Temporal Path Tracing (ReSTIR SSPT + SVGF Spatiotemporal Denoising + Weather 3.x Atmosphere)
+    // 6. Stage-3 Pure DX11 Temporal Path Tracing (ReSTIR SSPT + SVGF + Real t10 CSM Shadows + Clean Atmosphere)
     // Runs 100% natively in Linear HDR BEFORE def.tonemap, SMAA/TAA, and HUD/UI!
     bool  enableStage3GI      = true;   // Master toggle for mid-frame Linear HDR ReSTIR SSPT + SVGF + SSR + Sky engine
-    float s3SSGIIntensity     = 1.90f;  // True visible multi-bounce ReSTIR SSPT indirect radiosity (0.00 .. 3.00)
-    float s3SSGIOcclusion     = 1.12f;  // Grounded vehicle-chassis & sculptural sky visibility AO (0.00 .. 1.60)
+    float s3SSGIIntensity     = 0.42f;  // Restrained chromatic indirect bounce (0.00 .. 3.00; zero shadow washout!)
+    float s3SSGIOcclusion     = 1.12f;  // Grounded vehicle-chassis, guardrail & 3D canopy occlusion (0.00 .. 1.60)
     float s3SSGIRadius        = 22.0f;  // Max world-space Hi-Z path trace distance in meters (4.0 .. 36.0)
-    float s3SSRIntensity      = 2.05f;  // Real-time GGX & anisotropic vertically-stretched wet road SSR (0.00 .. 2.50)
-    float s3SSRRoadGloss      = 0.14f;  // Subtle realistic grazing sheen on dry asphalt (wet rain auto-boosts!)
-    float s3SkyVividness      = 0.62f;  // Weather 3.x 8K photographic skybox purity + airy pale horizon (0.00 .. 1.80)
-    float s3FogClear          = 0.42f;  // Airy silver-blue European optical air & rainy mountain mist (0.20 .. 1.00)
-    float s3SunScatter        = 0.78f;  // Restrained physical solar Mie scatter (0.00 .. 1.50)
-    float s3CabinLight        = 1.15f;  // Automotive satin-grain leather wrap & chrome cockpit sculpting (0.00 .. 2.00)
-    float s3GodRays           = 0.68f;  // Tight solar-cone crepuscular sun shafts (0.00 .. 2.00; zero cabin bleed!)
+    float s3SSRIntensity      = 1.05f;  // Crisp vehicle & close puddle SSR (0.00 .. 2.50; unified wet chain!)
+    float s3SSRRoadGloss      = 0.06f;  // Subtle realistic matte-satin sheen on dry asphalt
+    float s3SkyVividness      = 0.55f;  // Clean photographic skybox purity (0.00 .. 1.80)
+    float s3FogClear          = 0.65f;  // Density-adaptive European air (0.65x clear haze; 1.00x auto on heavy fog!)
+    float s3SunScatter        = 0.50f;  // Restrained physical solar Mie scatter (0.00 .. 1.50)
+    float s3CabinLight        = 0.85f;  // Deep velvety charcoal cab + crisp top-arc steering wheel skylight (0.00 .. 2.00)
+    float s3CabinExposure     = 1.22f;  // V25.4.1 Dedicated 24h interior cabin brightness (0.50 .. 2.20; decoupled from exterior!)
+    float s3GodRays           = 0.22f;  // Subtle tight solar-cone sun shafts (0.00 .. 2.00; zero milky veil!)
     bool  s3Auto24h           = true;   // 24-hour automatic sun-elevation & twilight lighting curve
-    float s3NightBounce       = 1.55f;  // Real-time night headlight/taillight/neon colored SSPT bounce (0.00 .. 2.50)
-    float s3ContactShadows    = 1.08f;  // 10-step micro-contact soft-penumbra tire & under-truck contact shadows (0.00 .. 1.50)
-    float s3DistanceShadows   = 1.05f;  // V20.0 12-step Hi-Z Distance Screen Space Shadows out to 360m (trees/bridges/buildings, 0.00 .. 1.50)
-    float s3OpticalGlare      = 0.36f;  // Physical glass optical halation strictly on bright headlights/LEDs/sun (0.00 .. 1.50)
-    float s3SVGFTemporal      = 0.86f;  // SVGF spatiotemporal accumulation stability (0.00 = spatial only .. 0.94 = max convergence)
-    float s3MultiBounce       = 0.85f;  // Infinite multi-bounce GI feedback gain (0.00 = 1-bounce .. 1.35 = rich multi-bounce)
-    float s3VolumetricClouds  = 0.48f;  // Gentle real-skybox cloud relief (respects Weather 3.x 8K real cloud photography!)
-    float s3CloudShadows      = 0.85f;  // Multi-scale Earth-locked drifting cloud shadows (natural ~0.7-stop shade!)
-    float s3CloudCoverage     = 0.48f;  // Cumulus Cloud Coverage / Sun-Break ratio (0.15 = sparse .. 0.85 = heavy clouds)
+    float s3NightBounce       = 1.35f;  // Real-time night headlight/taillight/neon colored SSPT bounce (0.00 .. 2.50)
+    float s3ContactShadows    = 1.08f;  // Micro-contact soft-penumbra tire & guardrail contact shadows (0.00 .. 1.50)
+    float s3DistanceShadows   = 0.80f;  // Hi-Z Distance Screen Space Shadows gated by real t10 CSM (0.00 .. 1.50)
+    float s3OpticalGlare      = 0.08f;  // Crisp pinpoint lens halation strictly on headlights/sun (0.00 .. 1.50)
+    float s3SVGFTemporal      = 0.86f;  // SVGF spatiotemporal accumulation stability (0.00 .. 0.94)
+    float s3MultiBounce       = 0.65f;  // Restrained multi-bounce GI feedback gain (0.00 .. 1.35)
+    float s3VolumetricClouds  = 0.00f;  // 0.00 = 100% pure untouched luminous skybox clouds (raise only for extra relief!)
+    float s3CloudShadows      = 0.45f;  // Natural Earth-locked cloud shadows strictly on real t10 sunlit pixels!
+    float s3CloudCoverage     = 0.48f;  // Cumulus Cloud Coverage / Sun-Break ratio (0.15 .. 0.85)
     int   s3AtmoMood          = 0;      // 0=Real-Camera Auto, 1=Golden Cinema, 2=Nordic Moody, 3=Blood Moon, 4=Neon Rain Night
     int   s3DebugView         = 0;      // 0=Final, 1=SSPT GI, 2=SVGF Refl, 3=Sky AO, 4=Soft Shadows, 5=God-Rays, 6=SVGF, 7=CloudShadows, 8=XeGTAO BentNorm, 9=UE5 3D Atmo
 
@@ -140,6 +153,7 @@ struct LightingConfig {
     bool  s2UseTonyMcMapface  = true;   // Official MIT Tony McMapface 48^3 3D LUT perceptual display transform (vs Cinema AgX)
     bool  s3UseUE5Atmo        = true;   // UE5 Hillaire 2020 4-LUT Physical Sky + 32^3 3D Volume Aerial Perspective
     bool  s3UseVBGI           = true;   // Intel XeGTAO Bent Normals + Therrien 2023 32-Bit Finite-Thickness Visibility Bitmask GI (CS)
+    bool  s3UsePbrIBL         = true;   // V24.0 Real-Time Split-Sum PBR Prefiltered 5-Mip GGX Cubemap + Irradiance + BRDF LUT!
 
     // V21.0 P2.5 Native ETS2 1.62 Full Material Engine (30 Material Overrides / >2,500 .rfx + G-Buffer Rain Ripples + Water/Glass/Decals!)
     bool  enableP2GbufferMaterials = true;  // Master toggle for all 30 P2/P2.5 native material overrides (OFF = 100% vanilla materials)
@@ -153,6 +167,7 @@ struct LightingConfig {
     int   dlssMode         = 2;     // 0=Off, 1=DLAA, 2=DLSS, 3=Built-in 6-DOF TAA / TAAU (All GPUs, ~0.4ms!)
     int   dlssPreset       = 3;     // 0=Default, 1=K (DLSS 4 Transformer), 2=J, 3=E (CNN 2x Faster FPS Default!), 4=M
     float dlssSharpness    = 0.35f; // AMD FidelityFX RCAS anti-ringing sharpening strength (0.00 .. 1.00)
+    float dlssEdgeProtect  = 0.60f; // V24.0 Edge-masked silhouette protection (sharpenmasked: kills sky/wire/treetop halos!)
     float dlssReactiveBias = 0.75f; // Moving-vehicle / disocclusion reactive mask strength (0.00 .. 1.00)
     float taaStability     = 0.88f; // Built-in 6-DOF TAA/TAAU temporal stability (0.50=crispest .. 0.95=calmest wires)
     int   s3PerfTier       = 1;     // Stage-3 GI/SSR Perf Tier: 0=Ultra (V21.4 full), 1=Balanced (Recommended), 2=Esports Max FPS

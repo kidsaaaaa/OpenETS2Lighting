@@ -51,7 +51,7 @@ float4 main(PSIn i) : SV_Target {
     float3 retroRGB = (vanLobe * vanMask * i.worldPosW.w * 0.002501) * cb0[2].xyz;
     float  vanRetro = Luma(retroRGB);
 
-    float2 screenUV = (i.projScreen.yz / i.projScreen.x) * cb0[12].xy;
+    float2 screenUV = (i.projScreen.yz / max(abs(i.projScreen.x), 1e-6)) * (i.projScreen.x >= 0.0 ? 1.0 : -1.0) * cb0[12].xy;
     int2   px       = int2(((1.0 / cb0[13].zw) * cb0[13].xy) * screenUV);
 
     float3 directDiff = g_lightDiff.Load(int3(px, 0)).rgb;
@@ -76,9 +76,9 @@ float4 main(PSIn i) : SV_Target {
     emissive.g = float((rgbe >> 5) & 0x3Fu) * expMul * 0.015873016;
     emissive.b = float((rgbe >> 11) & 0x1Fu) * expMul * 0.032258064;
 
-    // Live Split-Screen Left Side = 100% Exact Vanilla ETS2 Retroreflective Sign!
+    // Live Split-Screen Left Side = 100% Exact Vanilla ETS2 Retroreflective Sign (skip <=1024x1024 mirrors!)
     float normX = screenUV.x / max(cb0[13].z, 1e-5);
-    if (pSplitPos > 0.01 && cb0[13].x >= 1024.0 && normX < pSplitPos) {
+    if (pSplitPos > 0.01 && (cb0[13].x > 1024.0 || cb0[13].y > 1024.0) && normX < pSplitPos) {
         float3 vanLit = rawAlbedo * (directDiff + vanRetro.xxx + cb0[14].xyz * bakedAO) + directSpec * specColor + emissive * emMask;
         return float4(max(vanLit, 0.0), 1.0);
     }

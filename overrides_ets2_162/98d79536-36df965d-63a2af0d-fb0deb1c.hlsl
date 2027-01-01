@@ -131,7 +131,8 @@ PSOut main(PSIn i) {
     float  folW     = saturate(folVol * 0.85);
 
     float  effCanW  = lerp(canopyW, saturate(canopyW + 0.24 * folW), hasCanW ? folW : 0.0);
-    float3 Ncan     = normalize(lerp(i.normV, cb0[9].xyz, effCanW) + 1e-6);
+    float3 canBlend = lerp(rawN, cb0[9].xyz, effCanW);
+    float3 Ncan     = (dot(canBlend, canBlend) > 1e-4) ? normalize(canBlend) : rawN;
 
     float3 dp2perp  = cross(dp2, Ncan);
     float3 dp1perp  = cross(Ncan, dp1);
@@ -147,8 +148,9 @@ PSOut main(PSIn i) {
     float3 faceN    = cross(dp1, dp2);
     faceN = (dot(faceN, faceN) > 1e-12) ? normalize(faceN) : Ncan;
     float  nmBlend  = saturate(dot(Ncan, faceN) * 3.0);
-    float  specFace = saturate(dot(i.normV, faceN));
-    float3 finalN   = normalize(lerp(Ncan, Nmap, nmBlend * lerp(1.0, 0.78, folW)));
+    float  specFace = saturate(dot(rawN, faceN));
+    float3 fBlend   = lerp(Ncan, Nmap, nmBlend * lerp(1.0, 0.78, folW));
+    float3 finalN   = (dot(fBlend, fBlend) > 1e-4) ? normalize(fBlend) : Ncan;
 
     float  finalViewZ = i.viewP.z + 2.0 * rawTrans * i.normV.z;
 

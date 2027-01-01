@@ -46,7 +46,7 @@ private:
     };
 
     bool EnsureSharedStatesAndShaders();
-    bool EnsureSceneCopy(uint32_t width, uint32_t height, DXGI_FORMAT bbFmt);
+    bool EnsureSceneCopy(uint32_t width, uint32_t height, DXGI_FORMAT bbFmt, DXGI_FORMAT rtvFmt);
     bool EnsureHdrAuxTargets(uint32_t width, uint32_t height);
     void ReleaseSizeDependentResources();
     void ReleaseHdrAuxTargets();
@@ -95,6 +95,8 @@ private:
     RenderTarget m_lumDown64;
     RenderTarget m_lumAdapt[2];
     bool m_hdrAuxReady = false;
+    bool m_lumAdaptValid = false;
+    DXGI_FORMAT m_sceneCopySrvFmt = DXGI_FORMAT_UNKNOWN;
     uint32_t m_hdrAuxW = 0;
     uint32_t m_hdrAuxH = 0;
 };

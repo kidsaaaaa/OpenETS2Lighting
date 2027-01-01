@@ -19,6 +19,9 @@ cbuffer OLStage2 : register(b13) {
     float4 ol_p5;
     float4 ol_p6;
     float4 ol_p7;
+    float4 ol_p8;
+    float4 ol_p9;
+    float4 ol_p10;
 };
 
 SamplerState s0 : register(s0);
@@ -60,7 +63,9 @@ bool ExtractRoadMV(out float3 R0, out float3 R1, out float3 R2, out float3 t) {
         bool lenOK  = (abs(dot(r0.xyz, r0.xyz) - 1.0) < 0.05) &&
                       (abs(dot(r1.xyz, r1.xyz) - 1.0) < 0.05) &&
                       (abs(dot(r2.xyz, r2.xyz) - 1.0) < 0.05);
-        bool ortOK  = (abs(dot(r0.xyz, r1.xyz)) < 0.05) && (abs(dot(r0.xyz, r2.xyz)) < 0.05);
+        bool ortOK  = (abs(dot(r0.xyz, r1.xyz)) < 0.05) &&
+                      (abs(dot(r0.xyz, r2.xyz)) < 0.05) &&
+                      (abs(dot(r1.xyz, r2.xyz)) < 0.05);
         if (row3OK && lenOK && ortOK) {
             R0 = r0.xyz; R1 = r1.xyz; R2 = r2.xyz; t = float3(r0.w, r1.w, r2.w);
             return true;
@@ -106,6 +111,8 @@ PSOut main(PSIn i) {
 
     float4 tex0  = t6.Sample(s0, i.uv0m.xy);
     float4 tex1  = t0.Sample(s1, i.uv1);
+    float  g0AA  = max(t6.SampleBias(s0, i.uv0m.xy, 1.8).w * 0.95, t6.SampleBias(s0, i.uv0m.xy, 3.0).w * 1.10);
+    float  g1AA  = max(t0.SampleBias(s1, i.uv1, 1.8).w * 0.95, t0.SampleBias(s1, i.uv1, 3.0).w * 1.10);
     float  blend = t1.Sample(s2, i.uv0m.zw).x;
 
     float lL = Luma(t6.Sample(s0, i.uv0m.xy - stepX).rgb);
@@ -114,27 +121,34 @@ PSOut main(PSIn i) {
     float lB = Luma(t6.Sample(s0, i.uv0m.xy + stepY).rgb);
     float lC = Luma(tex0.rgb);
 
-    float3 N        = normalize(i.normV);
+    float  nLen2    = dot(i.normV, i.normV);
+    float3 N        = (nLen2 > 1e-8) ? (i.normV * rsqrt(nLen2)) : float3(0.0, 1.0, 0.0);
     float  dist     = abs(i.viewP.z);
     bool   hasOL    = (ol_p0.x > 0.01);
     float  roadStr  = hasOL ? clamp(ol_p6.w, 0.0, 2.0) : 0.0;
     float  rain     = hasOL ? saturate(ol_p6.y) : 0.0;
+    float  wetDep   = (hasOL && ol_p8.y > 0.5) ? max(rain, saturate(ol_p10.x)) : rain;
+    float  wetDrive = max(rain, wetDep * 0.92);
     float  nearFade = 1.0 - smoothstep(14.0, 52.0, dist);
+    float  aaBlend  = lerp(0.30, 0.95, smoothstep(14.0, 56.0, dist));
 
     float mask0 = saturate(cb0[2].x * 2.0);
     float mask1 = saturate(cb0[2].y * 2.0);
-    float wet0  = saturate((tex0.w - 0.005) * (7.5 + 4.5 * rain)) * rain * mask0 * saturate(roadStr);
-    float wet1  = saturate((tex1.w - 0.005) * (7.5 + 4.5 * rain)) * rain * mask1 * saturate(roadStr);
-    float film0 = saturate(rain * 1.15) * mask0 * saturate(roadStr);
-    float film1 = saturate(rain * 1.15) * mask1 * saturate(roadStr);
+    float effG0 = lerp(tex0.w, max(tex0.w, g0AA), aaBlend);
+    float effG1 = lerp(tex1.w, max(tex1.w, g1AA), aaBlend);
+    float wet0  = saturate((effG0 - 0.005) * (7.2 + 5.2 * wetDep)) * wetDrive * mask0 * saturate(roadStr);
+    float wet1  = saturate((effG1 - 0.005) * (7.2 + 5.2 * wetDep)) * wetDrive * mask1 * saturate(roadStr);
+    float film0 = saturate(wetDrive * 1.12) * mask0 * saturate(roadStr);
+    float film1 = saturate(wetDrive * 1.12) * mask1 * saturate(roadStr);
 
     float3 vcol2 = i.color0.xyz * 2.0;
     float4 texB  = lerp(tex0, tex1, blend);
     float3 alb0  = (tex0.xyz * cb0[0].xyz) * vcol2 * lerp(1.0, lerp(0.84, 0.38, wet0), film0);
     float3 alb1  = (tex1.xyz * cb0[0].xyz) * vcol2 * lerp(1.0, lerp(0.84, 0.38, wet1), film1);
     float3 spcB  = (texB.w * lerp(cb0[1].xyz, cb0[4].xyz, blend)) * vcol2;
-    float  shn0  = lerp(cb0[1].w, max(cb0[1].w, 58.0), wet0 * wet0);
-    float  shn1  = lerp(cb0[4].w, max(cb0[4].w, 58.0), wet1 * wet1);
+    float  farShinCap = lerp(56.0, 24.0, smoothstep(34.0, 115.0, dist));
+    float  shn0  = lerp(cb0[1].w, max(cb0[1].w, farShinCap), wet0 * wet0);
+    float  shn1  = lerp(cb0[4].w, max(cb0[4].w, farShinCap), wet1 * wet1);
 
     float  wetBlend  = lerp(wet0, wet1, blend);
     float3 finalAlb  = lerp(alb0, alb1, blend);
@@ -147,30 +161,28 @@ PSOut main(PSIn i) {
     float3 tanY     = (dot(scrD, scrD) > 1e-4) ? normalize(scrD) : float3(0.0, -1.0, 0.0);
     float  uvDamp   = 1.0 / (1.0 + max(length(dUVx), length(dUVy)) * 18.0);
     float  bumpGain = roadStr * nearFade * uvDamp * (1.0 - wetBlend * 0.85) * 0.72;
-    float3 microN   = normalize(N - tanX * clamp((lR - lL) * bumpGain, -0.20, 0.20)
-                                  - tanY * clamp((lB - lT) * bumpGain, -0.20, 0.20));
+    float3 microNraw = N - tanX * clamp((lR - lL) * bumpGain, -0.20, 0.20)
+                         - tanY * clamp((lB - lT) * bumpGain, -0.20, 0.20);
+    float3 microN    = microNraw * rsqrt(max(dot(microNraw, microNraw), 1e-8));
 
     float ripAmt = saturate(wetBlend * 1.60) * rain * (1.0 - smoothstep(9.5, 34.0, dist)) * saturate(roadStr);
     if (ripAmt > 0.005) {
         float3 R0, R1, R2, t;
-        bool   useVS = ExtractRoadMV(R0, R1, R2, t);
-        float2 worldXZ = i.uv0m.xy * 4.0;
-        float3 axisX = tanX, axisZ = tanY;
-        float  gndMask = 1.0;
-        if (useVS) {
+        if (ExtractRoadMV(R0, R1, R2, t)) {
             float nLocalY = microN.x * R0.y + microN.y * R1.y + microN.z * R2.y;
-            gndMask = smoothstep(0.35, 0.65, nLocalY);
-            float3 dv = i.viewP - t;
-            float3 pLocal = dv.x * R0 + dv.y * R1 + dv.z * R2;
-            worldXZ = WrapMod2_R(pLocal.xz, 256.0);
-            axisX   = float3(R0.x, R1.x, R2.x);
-            axisZ   = float3(R0.z, R1.z, R2.z);
-        }
-        if (gndMask > 0.01) {
-            float2 g0   = EvalRippleLayer(worldXZ, 1.50, 384.0, ol_p7.y, 1.7);
-            float2 g1   = EvalRippleLayer(worldXZ + float2(5.3, 9.1), 2.25, 576.0, ol_p7.y * 1.18 + 0.37, 13.3);
-            float2 grad = clamp((g0 * 0.72 + g1 * 0.52) * (0.155 * ripAmt * gndMask), -0.16, 0.16);
-            microN = normalize(microN + axisX * grad.x + axisZ * grad.y);
+            float gndMask = smoothstep(0.35, 0.65, nLocalY);
+            if (gndMask > 0.01) {
+                float3 dv      = i.viewP - t;
+                float3 pLocal  = dv.x * R0 + dv.y * R1 + dv.z * R2;
+                float2 worldXZ = WrapMod2_R(pLocal.xz, 256.0);
+                float3 axisX   = float3(R0.x, R1.x, R2.x);
+                float3 axisZ   = float3(R0.z, R1.z, R2.z);
+                float2 g0      = EvalRippleLayer(worldXZ, 1.50, 384.0, ol_p7.y, 1.7);
+                float2 g1      = EvalRippleLayer(worldXZ + float2(5.3, 9.1), 2.25, 576.0, ol_p7.y * 1.18 + 0.37, 13.3);
+                float2 grad    = clamp((g0 * 0.72 + g1 * 0.52) * (0.155 * ripAmt * gndMask), -0.16, 0.16);
+                float3 rn      = microN + axisX * grad.x + axisZ * grad.y;
+                microN = rn * rsqrt(max(dot(rn, rn), 1e-8));
+            }
         }
     }
 

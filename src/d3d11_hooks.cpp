@@ -7,12 +7,14 @@
 #include "dxr_engine.h"
 #include "render_pipeline.h"
 #include "overlay_ui.h"
+#include "weather_capture.h"
 #include "../third_party/minhook/include/MinHook.h"
 #include <mutex>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <vector>
+#include <unordered_map>
 #include <windows.h>
 
 namespace ol {
@@ -27,6 +29,7 @@ DlssEngine g_dlssEngine;
 DxrEngine g_dxrEngine;
 RenderPipeline g_pipeline;
 OverlayUI g_overlay;
+WeatherCapture g_weatherCapture;
 
 std::mutex g_hookMutex;
 bool g_mhInitialized = false;
@@ -63,6 +66,7 @@ using PFN_CreatePixelShader = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const v
 using PFN_PSSetShader = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11PixelShader*, ID3D11ClassInstance* const*, UINT);
 using PFN_PSSetSamplers = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, ID3D11SamplerState* const*);
 using PFN_OMSetRenderTargets = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, ID3D11RenderTargetView* const*, ID3D11DepthStencilView*);
+using PFN_OMSetBlendState = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11BlendState*, const FLOAT[4], UINT);
 using PFN_RSSetViewports = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, const D3D11_VIEWPORT*);
 using PFN_DrawIndexed = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, INT);
 using PFN_Draw = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT);
@@ -86,6 +90,7 @@ PFN_CreatePixelShader oCreatePixelShader = nullptr;
 PFN_PSSetShader oPSSetShader = nullptr;
 PFN_PSSetSamplers oPSSetSamplers = nullptr;
 PFN_OMSetRenderTargets oOMSetRenderTargets = nullptr;
+PFN_OMSetBlendState oOMSetBlendState = nullptr;
 PFN_RSSetViewports oRSSetViewports = nullptr;
 PFN_DrawIndexed oDrawIndexed = nullptr;
 PFN_Draw oDraw = nullptr;
@@ -110,35 +115,121 @@ uint32_t g_sceneRenderW = 0, g_sceneRenderH = 0;
 uint32_t g_prevMainRenderW = 0, g_prevMainRenderH = 0;
 int g_smallerGbufFrames = 0;
 bool g_sawMainGBufThisFrame = false;
+bool g_sawSmaller4RtvThisFrame = false;
 bool g_isMainGBufferJitterPass = false;
+bool g_isMainGBufferObjMvBound = false;
 bool g_isMainSceneJitterPass = false;
+bool g_currentIsObjMvPS = false;
 bool g_jitterAppliedThisFrame = false;
+
+// V23.0 O(1) RT4 Write-Mask BlendState Fix Cache (prevents IndependentBlendEnable=TRUE from silently dropping SV_Target4 o4!)
+struct Rt4BlendEntry {
+    ID3D11BlendState* orig  = nullptr;
+    ID3D11BlendState* fixed = nullptr;
+    bool needsFix = false;
+};
+std::unordered_map<ID3D11BlendState*, Rt4BlendEntry> g_rt4BlendMap;
+bool g_swappedRt4BlendState = false;
+ID3D11BlendState* g_savedOrigBlendState = nullptr;
+FLOAT g_savedBlendFactor[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+UINT  g_savedSampleMask = 0xFFFFFFFFu;
+
+void ClearRt4BlendCache() {
+    if (g_savedOrigBlendState) { g_savedOrigBlendState->Release(); g_savedOrigBlendState = nullptr; }
+    g_swappedRt4BlendState = false;
+    for (auto& kv : g_rt4BlendMap) {
+        if (kv.second.fixed && kv.second.fixed != kv.second.orig) kv.second.fixed->Release();
+        if (kv.second.orig) kv.second.orig->Release();
+    }
+    g_rt4BlendMap.clear();
+}
+
+ID3D11BlendState* GetOrCreateRt4BlendState(ID3D11BlendState* orig) {
+    if (!orig || !g_device) return orig;
+    auto it = g_rt4BlendMap.find(orig);
+    if (it != g_rt4BlendMap.end()) {
+        return it->second.needsFix ? it->second.fixed : orig;
+    }
+    if (g_rt4BlendMap.size() >= 256u) return orig;
+    D3D11_BLEND_DESC bd{};
+    orig->GetDesc(&bd);
+    Rt4BlendEntry entry{};
+    entry.orig = orig;
+    orig->AddRef();
+    if (bd.IndependentBlendEnable && bd.RenderTarget[4].RenderTargetWriteMask == 0 && !bd.RenderTarget[4].BlendEnable) {
+        bd.RenderTarget[4].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        ID3D11BlendState* fixed = nullptr;
+        if (SUCCEEDED(g_device->CreateBlendState(&bd, &fixed)) && fixed) {
+            entry.fixed = fixed;
+            entry.needsFix = true;
+        }
+    }
+    g_rt4BlendMap[orig] = entry;
+    return entry.needsFix ? entry.fixed : orig;
+}
+
+void RestoreRt4BlendStateIfSwapped(ID3D11DeviceContext* ctx) {
+    if (!g_swappedRt4BlendState || !ctx || !oOMSetBlendState) return;
+    oOMSetBlendState(ctx, g_savedOrigBlendState, g_savedBlendFactor, g_savedSampleMask);
+    if (g_savedOrigBlendState) { g_savedOrigBlendState->Release(); g_savedOrigBlendState = nullptr; }
+    g_swappedRt4BlendState = false;
+}
 bool g_dlssFinalBlitAttempted = false;
 D3D11_VIEWPORT g_gameVPs[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
 UINT g_gameVPCount = 0;
 bool g_vpCurrentlyShifted = false;
 float g_vpCurShiftX = 0.0f, g_vpCurShiftY = 0.0f;
 
-// V22.4 Official NVIDIA DLSS/TAAU Negative Texture Mip LOD Bias Sampler Cache (render-thread only, zero-cost at 100% scale!)
+// V22.5 O(1) Negative Texture Mip LOD Bias Sampler Cache + Exit-Restore Guard (zero leak to UI/post/mirrors!)
 struct BiasedSamplerEntry {
     ID3D11SamplerState* orig = nullptr;
     ID3D11SamplerState* biased = nullptr;
     bool eligible = false;
 };
-std::vector<BiasedSamplerEntry> g_samplerBiasCache;
+std::unordered_map<ID3D11SamplerState*, BiasedSamplerEntry> g_samplerBiasMap;
+std::unordered_map<ID3D11SamplerState*, ID3D11SamplerState*> g_biasedToOrigMap;
 float g_activeMipLodBias = 0.0f;
 float g_cachedMipLodBias = 0.0f;
 bool  g_loggedMipBias = false;
+bool  g_usedBiasedSamplerThisPass = false;
 
 void ClearBiasedSamplerCache() {
-    for (auto& e : g_samplerBiasCache) {
-        if (e.biased) {
-            e.biased->Release();
-            e.biased = nullptr;
+    for (auto& kv : g_samplerBiasMap) {
+        if (kv.second.biased) kv.second.biased->Release();
+        if (kv.second.orig)   kv.second.orig->Release();
+    }
+    g_samplerBiasMap.clear();
+    g_biasedToOrigMap.clear();
+    g_cachedMipLodBias = 0.0f;
+    g_usedBiasedSamplerThisPass = false;
+}
+
+void RestoreUnbiasedPSSamplers(ID3D11DeviceContext* ctx) {
+    if (!ctx || !oPSSetSamplers || !g_usedBiasedSamplerThisPass || g_biasedToOrigMap.empty()) {
+        g_usedBiasedSamplerThisPass = false;
+        return;
+    }
+    ID3D11SamplerState* cur[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT] = {};
+    ctx->PSGetSamplers(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, cur);
+    bool anyRestored = false;
+    ID3D11SamplerState* restored[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT] = {};
+    for (UINT i = 0; i < D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT; ++i) {
+        restored[i] = cur[i];
+        if (cur[i]) {
+            auto it = g_biasedToOrigMap.find(cur[i]);
+            if (it != g_biasedToOrigMap.end() && it->second) {
+                restored[i] = it->second;
+                anyRestored = true;
+            }
         }
     }
-    g_samplerBiasCache.clear();
-    g_cachedMipLodBias = 0.0f;
+    if (anyRestored) {
+        oPSSetSamplers(ctx, 0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, restored);
+    }
+    for (UINT i = 0; i < D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT; ++i) {
+        if (cur[i]) cur[i]->Release();
+    }
+    g_usedBiasedSamplerThisPass = false;
 }
 
 bool IsMipBiasEligibleFilter(D3D11_FILTER f) {
@@ -150,19 +241,19 @@ bool IsMipBiasEligibleFilter(D3D11_FILTER f) {
 
 ID3D11SamplerState* GetOrCreateBiasedSampler(ID3D11SamplerState* orig, float bias) {
     if (!orig || !g_device || bias >= -0.05f) return orig;
-    if (std::fabs(bias - g_cachedMipLodBias) > 0.01f || g_samplerBiasCache.size() > 256) {
+    if (std::fabs(bias - g_cachedMipLodBias) > 0.01f || g_samplerBiasMap.size() > 256) {
         ClearBiasedSamplerCache();
         g_cachedMipLodBias = bias;
     }
-    for (const auto& e : g_samplerBiasCache) {
-        if (e.orig == orig) {
-            return (e.eligible && e.biased) ? e.biased : orig;
-        }
+    auto it = g_samplerBiasMap.find(orig);
+    if (it != g_samplerBiasMap.end()) {
+        return (it->second.eligible && it->second.biased) ? it->second.biased : orig;
     }
     D3D11_SAMPLER_DESC sd{};
     orig->GetDesc(&sd);
     BiasedSamplerEntry entry{};
     entry.orig = orig;
+    orig->AddRef();
     entry.eligible = IsMipBiasEligibleFilter(sd.Filter) && (sd.MaxLOD > 0.0f);
     if (entry.eligible) {
         sd.MipLODBias = std::max(-4.0f, std::min(0.0f, sd.MipLODBias + bias));
@@ -173,11 +264,14 @@ ID3D11SamplerState* GetOrCreateBiasedSampler(ID3D11SamplerState* orig, float bia
         }
         g_inInternalCall = false;
     }
-    g_samplerBiasCache.push_back(entry);
-    if (entry.eligible && entry.biased && !g_loggedMipBias) {
-        g_loggedMipBias = true;
-        Logger::Info("DlssEngine V22.4: Texture Negative Mip LOD Bias ACTIVE (bias=%.3f for %ux%u -> %ux%u) — razor-sharp upscaled road/sign/dashboard textures!",
-                     bias, g_dlssEngine.GetRenderW(), g_dlssEngine.GetRenderH(), g_dlssEngine.GetOutW(), g_dlssEngine.GetOutH());
+    g_samplerBiasMap[orig] = entry;
+    if (entry.eligible && entry.biased) {
+        g_biasedToOrigMap[entry.biased] = orig;
+        if (!g_loggedMipBias) {
+            g_loggedMipBias = true;
+            Logger::Info("DlssEngine V22.5: Texture Negative Mip LOD Bias ACTIVE (bias=%.3f for %ux%u -> %ux%u) — razor-sharp upscaled textures!",
+                         bias, g_sceneRenderW, g_sceneRenderH, g_bbW, g_bbH);
+        }
     }
     return (entry.eligible && entry.biased) ? entry.biased : orig;
 }
@@ -203,6 +297,10 @@ struct alignas(16) Stage2Constants {
     float p5[4]; // x=useTonyMcMapface, y=useUE5Atmo, z=useVBGI, w=0.0f (reserved; never collides with stale disk overrides!)
     float p6[4]; // x=hasWorldCamPos (0/1), y=liveRainLevel (0..1), z=p2TruckCoatQuality, w=p2RoadMicroNormal
     float p7[4]; // x=p2FoliageVolume, y=elapsedSec (for G-Buffer raindrop ripples), z=hasRoadWorldMatrix (0/1), w=p2WaterGlassQuality
+    float p8[4]; // V24.0: x=liveSunFraction, y=validFlag(1.0), z=s2MirrorBalance, w=s2NightExposure
+    float p9[4]; // V24.0: x=s2Shadows, y=s2Highlights, z=s2Whites, w=s2Vibrance
+    float p10[4];// V24.0: x=liveWetDeposit(0..1), y=liveDaylight(0..1), z=s2DynamicContrast, w=p2WetGlossAA(1.0)
+    float p11[4];// V25.3: x=s2Clarity(0..1), y=s2ColorProfile(0..3), z=liveRain(0..1), w=liveSunElevNorm(0..1)
 };
 ID3D11Buffer* g_stage2CB = nullptr;
 bool g_loggedPreAAInject = false;
@@ -240,11 +338,15 @@ void UpdateJRDevoCoopState() {
     }
 }
 
+bool IsDlssWorkAllowed() {
+    if (g_jrdevoDetected || g_stage3GI.RanPreAAPrevFrame()) return false;
+    return g_dlssEngine.CanRun(g_config, g_sceneRenderW, g_sceneRenderH, g_bbW, g_bbH);
+}
+
 bool ShouldApplyDlssJitter() {
-    if (g_jrdevoDetected || !g_dlssEngine.IsJitterActive(g_config)) return false;
-    if (g_stage3GI.RanPreAAPrevFrame()) return false; // Game native TAA already jitters!
+    if (!IsDlssWorkAllowed()) return false;
     if (g_sceneRenderW < 640 || g_sceneRenderH < 360 || g_bbW < 640 || g_bbH < 360) return false;
-    if (g_sceneRenderW > g_bbW || g_sceneRenderH > g_bbH) return false; // Scaling > 100%: DLSS cannot downscale
+    // V22.5: >100% scaling now automatically engages Multi-Tap Karis SSAA + 6-DOF TAA, so keep jitter active!
     return true;
 }
 
@@ -253,8 +355,8 @@ void ReconcileDlssViewports(ID3D11DeviceContext* ctx, bool gameJustSet, bool for
     const bool wantShift = !forceUnshift && g_isMainSceneJitterPass && ShouldApplyDlssJitter() &&
                            (UINT)g_gameVPs[0].Width == g_sceneRenderW && (UINT)g_gameVPs[0].Height == g_sceneRenderH &&
                            g_gameVPs[0].TopLeftX == 0.0f && g_gameVPs[0].TopLeftY == 0.0f;
-    const float jx = g_dlssEngine.GetJitterX();
-    const float jy = g_dlssEngine.GetJitterY();
+    const float jx = std::max(-0.49f, std::min(0.49f, g_dlssEngine.GetJitterX()));
+    const float jy = std::max(-0.49f, std::min(0.49f, g_dlssEngine.GetJitterY()));
     if (!gameJustSet && wantShift == g_vpCurrentlyShifted &&
         (!wantShift || (g_vpCurShiftX == jx && g_vpCurShiftY == jy))) {
         return;
@@ -262,10 +364,10 @@ void ReconcileDlssViewports(ID3D11DeviceContext* ctx, bool gameJustSet, bool for
     if (wantShift) {
         D3D11_VIEWPORT v[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
         std::memcpy(v, g_gameVPs, g_gameVPCount * sizeof(D3D11_VIEWPORT));
+        // V22.5: Pure sub-pixel translation (|jx|,|jy| <= 0.49 < 0.50 keeps pixel centers 0.5 and W-0.5 strictly
+        // inside [jx, jx+W] under D3D11 top-left fill rule with ZERO +0.5..+1.0px stretch vs deferred/Stage-3/HUD!)
         v[0].TopLeftX += jx;
         v[0].TopLeftY += jy;
-        v[0].Width    += 1.0f; // +1px overscan prevents negative-jitter right/bottom edge drop
-        v[0].Height   += 1.0f;
         oRSSetViewports(ctx, g_gameVPCount, v);
         g_vpCurrentlyShifted = true;
         g_jitterAppliedThisFrame = true;
@@ -296,17 +398,45 @@ struct ScopedFsUnshiftGuard {
     }
 };
 
+MvpClass g_currentMvpClass = MvpClass::Generic;
+
 inline void RecordMvpForDlssIfNeeded(ID3D11DeviceContext* ctx, UINT indexCount, UINT startIndex, INT baseVertex) {
-    if (!g_isMainGBufferJitterPass || !g_context1 || g_gameVPCount == 0 || indexCount < 12u) return;
+    const bool wantObjMv = g_isMainGBufferObjMvBound && g_currentIsObjMvPS;
+    if (!g_isMainGBufferJitterPass || !g_context1 || g_gameVPCount == 0 || indexCount < 12u || !IsDlssWorkAllowed()) {
+        if (wantObjMv) {
+            g_inInternalCall = true;
+            g_dlssEngine.BindObjIdCB(ctx, g_context1, 0u);
+            g_inInternalCall = false;
+        }
+        return;
+    }
     const int layer = (g_gameVPs[0].MinDepth >= 0.85f) ? 1 : 0;
-    if (!g_dlssEngine.CanRecordMvp(layer)) return;
+    const MvpClass cls = (layer == 1) ? MvpClass::Generic : g_currentMvpClass;
+    const bool wantCamMvp = g_dlssEngine.CanRecordMvp(layer, cls);
+    const bool wantDynObj = wantObjMv && (layer == 0);
+    if (!wantCamMvp && !wantDynObj) {
+        if (wantObjMv) {
+            g_inInternalCall = true;
+            g_dlssEngine.BindObjIdCB(ctx, g_context1, 0u);
+            g_inInternalCall = false;
+        }
+        return;
+    }
     ID3D11Buffer* cb = nullptr;
     UINT first = 0, num = 0;
     g_context1->VSGetConstantBuffers1(0, 1, &cb, &first, &num);
-    if (!cb) return;
+    if (!cb) {
+        if (wantObjMv) {
+            g_inInternalCall = true;
+            g_dlssEngine.BindObjIdCB(ctx, g_context1, 0u);
+            g_inInternalCall = false;
+        }
+        return;
+    }
     const UINT byteOff = first * 16u + 64u;
     D3D11_BUFFER_DESC bd{};
     cb->GetDesc(&bd);
+    uint32_t assignedObjId = 0u;
     if (num >= 8u && byteOff + 64u <= bd.ByteWidth) {
         MvpDrawKey key{};
         ID3D11Buffer* ib = nullptr; DXGI_FORMAT ibFmt = DXGI_FORMAT_UNKNOWN; UINT ibOff = 0;
@@ -315,13 +445,24 @@ inline void RecordMvpForDlssIfNeeded(ID3D11DeviceContext* ctx, UINT indexCount, 
         ctx->IAGetVertexBuffers(0, 1, &vb, &vbStride, &vbOff);
         key.ib = ib; key.vb = vb; key.ibOffset = ibOff; key.vbOffset = vbOff;
         key.indexCount = indexCount; key.startIndex = startIndex; key.baseVertex = baseVertex;
+        key.ComputeHash();
         if (ib) ib->Release();
         if (vb) vb->Release();
         g_inInternalCall = true;
-        g_dlssEngine.RecordMvpCandidate(ctx, layer, cb, byteOff, key);
+        if (wantCamMvp) {
+            g_dlssEngine.RecordMvpCandidate(ctx, layer, cls, cb, byteOff, key);
+        }
+        if (wantDynObj) {
+            assignedObjId = g_dlssEngine.RecordDynamicObjectMvp(ctx, (cls == MvpClass::Vehicle), cb, byteOff, key);
+        }
         g_inInternalCall = false;
     }
     cb->Release();
+    if (wantObjMv) {
+        g_inInternalCall = true;
+        g_dlssEngine.BindObjIdCB(ctx, g_context1, assignedObjId);
+        g_inInternalCall = false;
+    }
 }
 
 enum class PSRole : int {
@@ -468,9 +609,9 @@ void UpdateStage2ConstantBuffer(ID3D11DeviceContext* ctx) {
     sc.p5[0] = g_config.s2UseTonyMcMapface ? 1.0f : 0.0f;
     sc.p5[1] = g_config.s3UseUE5Atmo ? 1.0f : 0.0f;
     sc.p5[2] = g_config.s3UseVBGI ? 1.0f : 0.0f;
-    sc.p5[3] = 0.0f;
-    sc.p6[0] = g_stage3GI.HasCapturedCamPosCB() ? 1.0f : 0.0f;
-    sc.p6[1] = (g_config.enableP2GbufferMaterials && g_stage3GI.IsReady()) ? g_stage3GI.GetLiveRainLevel() : 0.0f;
+    sc.p5[3] = std::max(0.0f, std::min(1.0f, g_config.s2BlackPoint));
+    sc.p6[0] = g_stage3GI.HasFreshCamPosCB() ? 1.0f : 0.0f;
+    sc.p6[1] = (g_config.enableP2GbufferMaterials && g_config.enableStage3GI && g_stage3GI.IsReady()) ? g_stage3GI.GetLiveRainLevel() : 0.0f;
     sc.p6[2] = g_config.enableP2GbufferMaterials ? g_config.p2TruckCoatQuality : 0.0f;
     sc.p6[3] = g_config.enableP2GbufferMaterials ? g_config.p2RoadMicroNormal  : 0.0f;
     const double nowSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_startTime).count();
@@ -478,6 +619,23 @@ void UpdateStage2ConstantBuffer(ID3D11DeviceContext* ctx) {
     sc.p7[1] = static_cast<float>(std::fmod(nowSec > 0.0 ? nowSec : 0.0, 3600.0));
     sc.p7[2] = g_config.enableP2GbufferMaterials ? 1.0f : 0.0f;
     sc.p7[3] = g_config.enableP2GbufferMaterials ? g_config.p2WaterGlassQuality : 0.0f;
+    const bool s3Ready = g_config.enableStage3GI && g_stage3GI.IsReady();
+    sc.p8[0]  = s3Ready ? g_stage3GI.GetLiveSunFraction() : 1.0f;
+    sc.p8[1]  = 1.0f;
+    sc.p8[2]  = std::max(0.70f, std::min(1.30f, g_config.s2MirrorBalance));
+    sc.p8[3]  = std::max(0.50f, std::min(2.00f, g_config.s2NightExposure));
+    sc.p9[0]  = std::max(-0.50f, std::min(0.50f, g_config.s2Shadows));
+    sc.p9[1]  = std::max(-0.50f, std::min(0.50f, g_config.s2Highlights));
+    sc.p9[2]  = std::max(-0.50f, std::min(0.50f, g_config.s2Whites));
+    sc.p9[3]  = std::max(0.50f, std::min(1.50f, g_config.s2Vibrance));
+    sc.p10[0] = (g_config.enableP2GbufferMaterials && s3Ready) ? g_stage3GI.GetLiveWetDeposit() : 0.0f;
+    sc.p10[1] = s3Ready ? g_stage3GI.GetLiveDaylight() : 1.0f;
+    sc.p10[2] = std::max(0.0f, std::min(1.0f, g_config.s2DynamicContrast));
+    sc.p10[3] = 1.0f;
+    sc.p11[0] = std::max(0.0f, std::min(1.0f, g_config.s2Clarity));
+    sc.p11[1] = (float)std::max(0, std::min(3, g_config.s2ColorProfile));
+    sc.p11[2] = s3Ready ? g_stage3GI.GetLiveRainLevel() : 0.0f;
+    sc.p11[3] = s3Ready ? std::max(0.0f, std::min(1.0f, g_stage3GI.GetLiveSunElevDeg() / 60.0f)) : 0.60f;
 
     D3D11_MAPPED_SUBRESOURCE ms{};
     if (SUCCEEDED(ctx->Map(g_stage2CB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
@@ -507,6 +665,10 @@ bool EnsureBackbufferRTV(IDXGISwapChain* sc, ID3D11Texture2D** outBBTex) {
     if (!sc || !g_device) return false;
     ID3D11Texture2D* bb = nullptr;
     if (FAILED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&bb)) || !bb) return false;
+    // V22.5: Recreate g_bbRTV if swapchain backbuffer resource pointer changed (e.g. Flip-model buffer rotation/recreate)!
+    if (g_bbRTV && g_bbTexPtr != nullptr && g_bbTexPtr != (void*)bb) {
+        ReleaseBackbufferRTV();
+    }
     {
         D3D11_TEXTURE2D_DESC bd{};
         bb->GetDesc(&bd);
@@ -527,15 +689,11 @@ bool EnsureBackbufferRTV(IDXGISwapChain* sc, ID3D11Texture2D** outBBTex) {
 }
 
 bool TryExecuteDlssFinalBlit(ID3D11DeviceContext* ctx) {
-    if (g_jrdevoDetected || g_config.dlssMode <= 0 || !g_dlssEngine.IsReady() ||
-        g_dlssEngine.RanThisFrame() || g_dlssFinalBlitAttempted) {
+    if (!IsDlssWorkAllowed() || g_dlssEngine.RanThisFrame() || g_dlssFinalBlitAttempted) {
         return false;
     }
     if (g_stage3GI.RanPreAAThisFrame() || g_stage3GI.RanPreAAPrevFrame()) {
         return false; // Game native TAA is active — do not stack DLSS/TAA on top!
-    }
-    if (g_sceneRenderW > g_bbW || g_sceneRenderH > g_bbH) {
-        return false; // >100% scaling fast exit
     }
     if (!g_dlssEngine.HasHwDepthThisFrame()) {
         return false;
@@ -571,7 +729,13 @@ bool TryExecuteDlssFinalBlit(ID3D11DeviceContext* ctx) {
             }
         }
     }
-    if (!isBB || outW < 640 || outH < 360) {
+    // V22.5 Fullscreen Viewport Guard: never intercept subrect preview / PiP / UI quad blits!
+    const bool vpFull = (g_gameVPCount > 0) &&
+                        (std::fabs(g_gameVPs[0].TopLeftX) < 0.5f) &&
+                        (std::fabs(g_gameVPs[0].TopLeftY) < 0.5f) &&
+                        ((UINT)std::lround(g_gameVPs[0].Width) == outW) &&
+                        ((UINT)std::lround(g_gameVPs[0].Height) == outH);
+    if (!isBB || !vpFull || outW < 640 || outH < 360) {
         rtRes->Release();
         rtv0->Release();
         return false;
@@ -806,11 +970,20 @@ void STDMETHODCALLTYPE hkPSSetShader(ID3D11DeviceContext* ctx, ID3D11PixelShader
         } else {
             g_currentPSRole = PSRole::None;
         }
+        // V22.5 Lock-Free 3-Tier MVP Shader Classification + V23.0 Per-Object 3D MV Tagging
+        if (g_tracker.IsStaticWorldPS(pPixelShader)) {
+            g_currentMvpClass = MvpClass::StaticWorld;
+        } else if (g_tracker.IsVehiclePS(pPixelShader)) {
+            g_currentMvpClass = MvpClass::Vehicle;
+        } else {
+            g_currentMvpClass = MvpClass::Generic;
+        }
+        g_currentIsObjMvPS = g_tracker.IsObjMvPS(pPixelShader);
     }
     if (!g_inInternalCall && pPixelShader && g_config.enabled && g_config.enableShaderOverrides) {
         const bool isP2 = (ctx == g_context)
             ? (g_currentPSRole == PSRole::P2GbufferMaterial || g_currentPSRole == PSRole::P2RoadRipple)
-            : g_tracker.IsP2GbufferMaterialPS(pPixelShader);
+            : (g_tracker.IsP2GbufferMaterialPS(pPixelShader) || g_tracker.IsRoadRipplePS(pPixelShader));
         if (g_config.enableP2GbufferMaterials || !isP2) {
             if (ID3D11PixelShader* ov = g_tracker.GetOverridePSFast(pPixelShader)) {
                 if (g_stage2CB) {
@@ -842,6 +1015,7 @@ void STDMETHODCALLTYPE hkPSSetSamplers(ID3D11DeviceContext* ctx, UINT StartSlot,
             if (b != s) changed = true;
         }
         if (changed) {
+            g_usedBiasedSamplerThisPass = true;
             oPSSetSamplers(ctx, StartSlot, NumSamplers, swapped);
             return;
         }
@@ -869,17 +1043,48 @@ void STDMETHODCALLTYPE hkRSSetViewports(ID3D11DeviceContext* ctx, UINT NumViewpo
     oRSSetViewports(ctx, NumViewports, pViewports);
 }
 
+void STDMETHODCALLTYPE hkOMSetBlendState(ID3D11DeviceContext* ctx, ID3D11BlendState* pBlendState,
+                                         const FLOAT BlendFactor[4], UINT SampleMask) {
+    if (!g_inInternalCall && ctx == g_context) {
+        if (g_isMainGBufferObjMvBound && pBlendState) {
+            ID3D11BlendState* fixed = GetOrCreateRt4BlendState(pBlendState);
+            if (fixed != pBlendState) {
+                if (g_savedOrigBlendState) g_savedOrigBlendState->Release();
+                g_savedOrigBlendState = pBlendState;
+                g_savedOrigBlendState->AddRef();
+                if (BlendFactor) std::memcpy(g_savedBlendFactor, BlendFactor, sizeof(g_savedBlendFactor));
+                else { g_savedBlendFactor[0] = g_savedBlendFactor[1] = g_savedBlendFactor[2] = g_savedBlendFactor[3] = 1.0f; }
+                g_savedSampleMask = SampleMask;
+                g_swappedRt4BlendState = true;
+                oOMSetBlendState(ctx, fixed, BlendFactor, SampleMask);
+                return;
+            }
+        }
+        if (g_swappedRt4BlendState) {
+            if (g_savedOrigBlendState) { g_savedOrigBlendState->Release(); g_savedOrigBlendState = nullptr; }
+            g_swappedRt4BlendState = false;
+        }
+    }
+    oOMSetBlendState(ctx, pBlendState, BlendFactor, SampleMask);
+}
+
 void STDMETHODCALLTYPE hkOMSetRenderTargets(ID3D11DeviceContext* ctx, UINT NumViews,
                                             ID3D11RenderTargetView* const* ppRenderTargetViews,
                                             ID3D11DepthStencilView* pDepthStencilView) {
     if (!g_inInternalCall && ctx == g_context) {
         bool isGBuf = false;
         bool isGBufJitter = false;
+        bool isObjMvBound = false;
         bool isJitterPass = false;
         bool isBB = false;
         bool isTonemapRT = false;
+        ID3D11RenderTargetView* objIdRtv = nullptr;
 
-        const bool needDlss = !g_jrdevoDetected && g_config.dlssMode > 0 && g_dlssEngine.IsReady();
+        const bool needDlss = IsDlssWorkAllowed();
+        // V22.5: On non-NGX / AMD / Intel GPUs with dlssMode 1/2, probe 4-RTV G-Buffer dims so >100% SSAA+TAA auto-activates!
+        const bool probeSsaa = (!needDlss && !g_jrdevoDetected && !g_stage3GI.RanPreAAPrevFrame() &&
+                                g_config.dlssMode > 0 && g_dlssEngine.IsReady() &&
+                                g_bbW >= 640 && g_bbH >= 360);
         const bool needTonemapCheck = g_config.enabled && g_config.enableStage3GI &&
                                       g_stage3GI.HasCapturedGBuffer() && !g_stage3GI.RanThisFrame();
         const bool needDXR = g_config.enableHardwareDXR && g_dxrEngine.IsHardwareDXRReady();
@@ -887,9 +1092,9 @@ void STDMETHODCALLTYPE hkOMSetRenderTargets(ID3D11DeviceContext* ctx, UINT NumVi
         // Fast-skip shadow passes (NumViews==0) and 2-RTV without scene DSV with ZERO COM calls!
         const bool check2RtvGlass = (NumViews == 2 && pDepthStencilView != nullptr && needDlss && g_sceneDepthTexPtr != nullptr);
         if (NumViews > 0 && (NumViews != 2 || check2RtvGlass) && ppRenderTargetViews && ppRenderTargetViews[0] &&
-            (needDlss || needTonemapCheck || needDXR)) {
+            (needDlss || probeSsaa || needTonemapCheck || needDXR)) {
 
-            if (NumViews == 4 && pDepthStencilView != nullptr && (needDlss || needDXR)) {
+            if (NumViews == 4 && pDepthStencilView != nullptr && (needDlss || probeSsaa || needDXR)) {
                 // Main 3D G-Buffer candidate (~3-4 binds/frame!)
                 ID3D11Resource* r0 = nullptr;
                 ppRenderTargetViews[0]->GetResource(&r0);
@@ -901,7 +1106,7 @@ void STDMETHODCALLTYPE hkOMSetRenderTargets(ID3D11DeviceContext* ctx, UINT NumVi
                         t2->Release();
                         if (td.SampleDesc.Count == 1 && td.Width >= 640 && td.Height >= 360 &&
                             !(td.Width <= 1024 && td.Height <= 1024 && td.Width == td.Height)) {
-                            if (needDlss) {
+                            if (needDlss || (probeSsaa && (td.Width > g_bbW || td.Height > g_bbH))) {
                                 const uint64_t area = (uint64_t)td.Width * (uint64_t)td.Height;
                                 const uint64_t curArea = (uint64_t)g_dlssEngine.GetSceneDepthW() * (uint64_t)g_dlssEngine.GetSceneDepthH();
                                 // V22.4 Mirror/Rain-Reflection Guard: reject smaller 4-RTV passes when previous frame's main scene was larger
@@ -909,7 +1114,9 @@ void STDMETHODCALLTYPE hkOMSetRenderTargets(ID3D11DeviceContext* ctx, UINT NumVi
                                 const bool smallerThanPrevMain = (g_prevMainRenderW >= 640 && g_prevMainRenderH >= 360) &&
                                                                  (td.Width < g_prevMainRenderW || td.Height < g_prevMainRenderH) &&
                                                                  (g_smallerGbufFrames < 2);
-                                if (!smallerThanPrevMain && (curArea == 0 || area >= curArea)) {
+                                if (smallerThanPrevMain) {
+                                    g_sawSmaller4RtvThisFrame = true;
+                                } else if (curArea == 0 || area >= curArea) {
                                     ID3D11Resource* dRes = nullptr;
                                     pDepthStencilView->GetResource(&dRes);
                                     if (dRes) {
@@ -926,6 +1133,14 @@ void STDMETHODCALLTYPE hkOMSetRenderTargets(ID3D11DeviceContext* ctx, UINT NumVi
                                     g_sawMainGBufThisFrame = true;
                                     isGBufJitter = true;
                                     isJitterPass = true;
+                                    // V23.0 Attach 5th G-Buffer RTV o4 (R32G32_FLOAT: objId, svPos.z) for zero-VS-override per-object 3D MV!
+                                    if (g_context1 && g_config.enabled && g_config.enableShaderOverrides &&
+                                        g_config.enableP2GbufferMaterials && g_dlssEngine.IsObjMvReady()) {
+                                        g_inInternalCall = true;
+                                        objIdRtv = g_dlssEngine.BeginGBufferObjIdPass(ctx, td.Width, td.Height);
+                                        g_inInternalCall = false;
+                                        if (objIdRtv) isObjMvBound = true;
+                                    }
                                 }
                             }
                             if (needDXR) {
@@ -1003,13 +1218,51 @@ void STDMETHODCALLTYPE hkOMSetRenderTargets(ID3D11DeviceContext* ctx, UINT NumVi
                 }
             }
         }
+        const bool wasJitterPass  = g_isMainSceneJitterPass;
+        const bool wasObjMvBound  = g_isMainGBufferObjMvBound;
         g_isMainGBufferBound      = isGBuf;
         g_isMainGBufferJitterPass = isGBufJitter;
+        g_isMainGBufferObjMvBound = isObjMvBound;
         g_isMainSceneJitterPass   = isJitterPass;
         g_isBackbufferBound       = isBB;
         g_isTonemapTargetBound    = isTonemapRT;
 
-        oOMSetRenderTargets(ctx, NumViews, ppRenderTargetViews, pDepthStencilView);
+        if (isObjMvBound && objIdRtv && NumViews == 4 && ppRenderTargetViews) {
+            ID3D11RenderTargetView* rtvs5[5] = {
+                ppRenderTargetViews[0], ppRenderTargetViews[1],
+                ppRenderTargetViews[2], ppRenderTargetViews[3],
+                objIdRtv
+            };
+            oOMSetRenderTargets(ctx, 5, rtvs5, pDepthStencilView);
+            // Ensure active BlendState allows writing to RT4 (fixes IndependentBlendEnable=TRUE with RT4 mask==0!)
+            if (oOMSetBlendState) {
+                ID3D11BlendState* curBS = nullptr;
+                FLOAT curBF[4] = {};
+                UINT curSM = 0xFFFFFFFFu;
+                ctx->OMGetBlendState(&curBS, curBF, &curSM);
+                if (curBS) {
+                    ID3D11BlendState* fixedBS = GetOrCreateRt4BlendState(curBS);
+                    if (fixedBS != curBS) {
+                        if (g_savedOrigBlendState) g_savedOrigBlendState->Release();
+                        g_savedOrigBlendState = curBS; // transfer AddRef
+                        std::memcpy(g_savedBlendFactor, curBF, sizeof(g_savedBlendFactor));
+                        g_savedSampleMask = curSM;
+                        g_swappedRt4BlendState = true;
+                        oOMSetBlendState(ctx, fixedBS, curBF, curSM);
+                    } else {
+                        curBS->Release();
+                    }
+                }
+            }
+        } else {
+            oOMSetRenderTargets(ctx, NumViews, ppRenderTargetViews, pDepthStencilView);
+            if (wasObjMvBound) {
+                RestoreRt4BlendStateIfSwapped(ctx);
+            }
+        }
+        if (wasJitterPass && !isJitterPass) {
+            RestoreUnbiasedPSSamplers(ctx);
+        }
         if (isJitterPass || g_vpCurrentlyShifted) {
             ReconcileDlssViewports(ctx, false, false);
         }
@@ -1057,7 +1310,7 @@ void STDMETHODCALLTYPE hkUpdateSubresource1(ID3D11DeviceContext1* ctx, ID3D11Res
 // Eliminates NVIDIA Ada/Ampere 8x8 hardware Z-compression garbage speckle (white stars on dark cabin when driving!).
 inline void TrySnapshotDlssDepthBeforeDiscard(ID3D11DeviceContext* ctx, ID3D11Resource* res, const char* tag) {
     if (g_inInternalCall || !ctx || ctx != g_context || !res) return;
-    if (g_jrdevoDetected || g_config.dlssMode <= 0 || !g_dlssEngine.IsReady()) return;
+    if (!IsDlssWorkAllowed()) return;
     if (g_dlssEngine.HasHwDepthSnapThisFrame()) return;
     if ((void*)res == g_sceneDepthTexPtr || g_dlssEngine.IsSceneDepthResource(res)) {
         g_inInternalCall = true;
@@ -1080,7 +1333,7 @@ void STDMETHODCALLTYPE hkDiscardResource(ID3D11DeviceContext1* ctx, ID3D11Resour
 
 void STDMETHODCALLTYPE hkDiscardView(ID3D11DeviceContext1* ctx, ID3D11View* pResourceView) {
     if (!g_inInternalCall && (ID3D11DeviceContext*)ctx == g_context && pResourceView &&
-        !g_jrdevoDetected && g_config.dlssMode > 0 && g_dlssEngine.IsReady() &&
+        IsDlssWorkAllowed() &&
         !g_dlssEngine.HasHwDepthSnapThisFrame() && g_dlssEngine.HasHwDepthThisFrame()) {
         ID3D11Resource* res = nullptr;
         pResourceView->GetResource(&res);
@@ -1095,7 +1348,7 @@ void STDMETHODCALLTYPE hkDiscardView(ID3D11DeviceContext1* ctx, ID3D11View* pRes
 void STDMETHODCALLTYPE hkDiscardView1(ID3D11DeviceContext1* ctx, ID3D11View* pResourceView,
                                       const D3D11_RECT* pRects, UINT NumRects) {
     if (!g_inInternalCall && (ID3D11DeviceContext*)ctx == g_context && pResourceView &&
-        !g_jrdevoDetected && g_config.dlssMode > 0 && g_dlssEngine.IsReady() &&
+        IsDlssWorkAllowed() &&
         !g_dlssEngine.HasHwDepthSnapThisFrame() && g_dlssEngine.HasHwDepthThisFrame()) {
         ID3D11Resource* res = nullptr;
         pResourceView->GetResource(&res);
@@ -1110,7 +1363,7 @@ void STDMETHODCALLTYPE hkDiscardView1(ID3D11DeviceContext1* ctx, ID3D11View* pRe
 void STDMETHODCALLTYPE hkDrawIndexed(ID3D11DeviceContext* ctx, UINT IndexCount, UINT StartIndexLocation, INT BaseVertexLocation) {
     const bool needStage3  = g_config.enabled && g_config.enableStage3GI;
     const bool needStage2  = g_config.enabled && g_config.enableShaderOverrides;
-    const bool needDlss    = !g_jrdevoDetected && g_config.dlssMode > 0 && g_dlssEngine.IsReady();
+    const bool needDlss    = IsDlssWorkAllowed();
     if (!g_inInternalCall && ctx == g_context && (needStage3 || needStage2 || needDlss)) {
         // V22.4 Final Scale Blit -> Built-in NVIDIA DLAA / DLSS 4 / 6-DOF TAA + RCAS direct output to SwapChain Backbuffer!
         if (needDlss && !g_dlssEngine.RanThisFrame() && !g_dlssFinalBlitAttempted &&
@@ -1190,7 +1443,7 @@ void STDMETHODCALLTYPE hkDrawIndexed(ID3D11DeviceContext* ctx, UINT IndexCount, 
                 ctx->PSGetShaderResources(0, 1, &origHdr);
                 if (origHdr) {
                     g_inInternalCall = true;
-                    ID3D11ShaderResourceView* enhanced = g_stage3GI.ExecuteBeforeTonemap(ctx, origHdr, g_config, g_frameNumber, &g_dxrEngine);
+                    ID3D11ShaderResourceView* enhanced = g_stage3GI.ExecuteBeforeTonemap(ctx, origHdr, g_config, g_frameNumber, &g_dxrEngine, g_bbW, g_bbH);
                     g_inInternalCall = false;
                     if (enhanced) {
                         if (!g_loggedPreAAInject) {
@@ -1229,7 +1482,7 @@ void STDMETHODCALLTYPE hkDrawIndexed(ID3D11DeviceContext* ctx, UINT IndexCount, 
                 }
                 if (needStage3 && origHdr) {
                     g_inInternalCall = true;
-                    enhanced = g_stage3GI.ExecuteBeforeTonemap(ctx, origHdr, g_config, g_frameNumber, &g_dxrEngine);
+                    enhanced = g_stage3GI.ExecuteBeforeTonemap(ctx, origHdr, g_config, g_frameNumber, &g_dxrEngine, g_bbW, g_bbH);
                     g_inInternalCall = false;
                 }
 
@@ -1264,7 +1517,7 @@ void STDMETHODCALLTYPE hkDrawIndexed(ID3D11DeviceContext* ctx, UINT IndexCount, 
         }
     }
     if (!g_inInternalCall && ctx == g_context) {
-        if (needDlss) {
+        if (needDlss || g_isMainGBufferObjMvBound) {
             RecordMvpForDlssIfNeeded(ctx, IndexCount, StartIndexLocation, BaseVertexLocation);
         }
         if (g_isMainGBufferBound && g_config.enabled && g_config.enableStage3GI && g_config.enableHardwareDXR && g_dxrEngine.IsHardwareDXRReady()) {
@@ -1285,7 +1538,7 @@ void STDMETHODCALLTYPE hkDrawIndexed(ID3D11DeviceContext* ctx, UINT IndexCount, 
 void STDMETHODCALLTYPE hkDraw(ID3D11DeviceContext* ctx, UINT VertexCount, UINT StartVertexLocation) {
     const bool needStage3 = g_config.enabled && g_config.enableStage3GI;
     const bool needStage2 = g_config.enabled && g_config.enableShaderOverrides;
-    const bool needDlss   = !g_jrdevoDetected && g_config.dlssMode > 0 && g_dlssEngine.IsReady();
+    const bool needDlss   = IsDlssWorkAllowed();
     if (!g_inInternalCall && ctx == g_context && (needStage3 || needStage2 || needDlss)) {
         // V22.4 Final Scale Blit -> Built-in NVIDIA DLAA / DLSS 4 / 6-DOF TAA + RCAS direct output to SwapChain Backbuffer!
         if (needDlss && !g_dlssEngine.RanThisFrame() && !g_dlssFinalBlitAttempted &&
@@ -1353,7 +1606,7 @@ void STDMETHODCALLTYPE hkDraw(ID3D11DeviceContext* ctx, UINT VertexCount, UINT S
                 ctx->PSGetShaderResources(0, 1, &origHdr);
                 if (origHdr) {
                     g_inInternalCall = true;
-                    ID3D11ShaderResourceView* enhanced = g_stage3GI.ExecuteBeforeTonemap(ctx, origHdr, g_config, g_frameNumber, &g_dxrEngine);
+                    ID3D11ShaderResourceView* enhanced = g_stage3GI.ExecuteBeforeTonemap(ctx, origHdr, g_config, g_frameNumber, &g_dxrEngine, g_bbW, g_bbH);
                     g_inInternalCall = false;
                     if (enhanced) {
                         if (!g_loggedPreAAInject) {
@@ -1392,7 +1645,7 @@ void STDMETHODCALLTYPE hkDraw(ID3D11DeviceContext* ctx, UINT VertexCount, UINT S
                 }
                 if (needStage3 && origHdr) {
                     g_inInternalCall = true;
-                    enhanced = g_stage3GI.ExecuteBeforeTonemap(ctx, origHdr, g_config, g_frameNumber, &g_dxrEngine);
+                    enhanced = g_stage3GI.ExecuteBeforeTonemap(ctx, origHdr, g_config, g_frameNumber, &g_dxrEngine, g_bbW, g_bbH);
                     g_inInternalCall = false;
                 }
 
@@ -1459,10 +1712,18 @@ void STDMETHODCALLTYPE hkDrawIndexedInstanced(ID3D11DeviceContext* ctx, UINT Ind
             return;
         }
     }
-    if (!g_inInternalCall && ctx == g_context && g_dxrEngine.IsDumpingThisFrame()) {
-        g_inInternalCall = true;
-        g_dxrEngine.InspectDrawForDump(ctx, g_tracker, IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation);
-        g_inInternalCall = false;
+    if (!g_inInternalCall && ctx == g_context) {
+        if (g_isMainGBufferObjMvBound && g_currentIsObjMvPS) {
+            // V23.0: Instanced draws do not carry per-instance MVP in CB0 -> tag objId=0 cleanly!
+            g_inInternalCall = true;
+            g_dlssEngine.BindObjIdCB(ctx, g_context1, 0u);
+            g_inInternalCall = false;
+        }
+        if (g_dxrEngine.IsDumpingThisFrame()) {
+            g_inInternalCall = true;
+            g_dxrEngine.InspectDrawForDump(ctx, g_tracker, IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation);
+            g_inInternalCall = false;
+        }
     }
     TrackDrawCall(ctx, IndexCountPerInstance * InstanceCount);
     oDrawIndexedInstanced(ctx, IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
@@ -1471,8 +1732,8 @@ void STDMETHODCALLTYPE hkDrawIndexedInstanced(ID3D11DeviceContext* ctx, UINT Ind
 void STDMETHODCALLTYPE hkClearDepthStencilView(ID3D11DeviceContext* ctx, ID3D11DepthStencilView* pDSV,
                                                UINT ClearFlags, FLOAT Depth, UINT8 Stencil) {
     if (!g_inInternalCall && ctx == g_context && pDSV) {
-        // V22.4: If scene depth was already drawn to this frame and is about to be cleared, snapshot it first!
-        if (!g_jrdevoDetected && g_config.dlssMode > 0 && g_dlssEngine.IsReady() &&
+        // V22.5: If scene depth was already drawn to this frame and is about to be cleared, snapshot it first!
+        if (IsDlssWorkAllowed() &&
             !g_dlssEngine.HasHwDepthSnapThisFrame() && g_dlssEngine.HasRecordedAnyMvpThisFrame() &&
             (ClearFlags & D3D11_CLEAR_DEPTH)) {
             ID3D11Resource* dRes = nullptr;
@@ -1491,6 +1752,13 @@ void STDMETHODCALLTYPE hkClearDepthStencilView(ID3D11DeviceContext* ctx, ID3D11D
 // -----------------------------------------------------------------------------
 void InitGraphicsForSwapChain(IDXGISwapChain* sc) {
     if (g_pipelineReady || !sc) return;
+
+    // V22.5: Reject tiny or windowless helper swapchains (overlays / CEF / launchers) so they never steal g_mainSwapChain!
+    DXGI_SWAP_CHAIN_DESC preDesc{};
+    if (FAILED(sc->GetDesc(&preDesc)) || !preDesc.OutputWindow ||
+        preDesc.BufferDesc.Width < 320u || preDesc.BufferDesc.Height < 240u) {
+        return;
+    }
 
     ID3D11Device* dev = nullptr;
     if (FAILED(sc->GetDevice(__uuidof(ID3D11Device), (void**)&dev)) || !dev) {
@@ -1555,6 +1823,7 @@ void InitGraphicsForSwapChain(IDXGISwapChain* sc) {
         Logger::Info("V14 Pure DX11 Temporal Path Tracing (ReSTIR SSPT + SVGF) mode active — D3D12 interop skipped for maximum stability & FPS.");
     }
     if (g_hwnd) {
+        g_overlay.SetToggleMenuKey(g_config.toggleMenuKey);
         g_overlay.Init(g_hwnd, g_device, g_context, g_dllDir);
     }
     UpdateJRDevoCoopState();
@@ -1585,6 +1854,7 @@ void InitGraphicsForSwapChain(IDXGISwapChain* sc) {
         void* pDraw = GetVTableEntry(g_context, 13);
         void* pDrawIdxInst = GetVTableEntry(g_context, 20);
         void* pOMSetRT = GetVTableEntry(g_context, 33);
+        void* pOMSetBS = GetVTableEntry(g_context, 35);
         void* pRSSetVP = GetVTableEntry(g_context, 44);
         void* pClearDSV = GetVTableEntry(g_context, 53);
         if (pPSSet && MH_CreateHook(pPSSet, (void*)&hkPSSetShader, (void**)&oPSSetShader) == MH_OK) MH_EnableHook(pPSSet);
@@ -1593,6 +1863,7 @@ void InitGraphicsForSwapChain(IDXGISwapChain* sc) {
         if (pDraw && MH_CreateHook(pDraw, (void*)&hkDraw, (void**)&oDraw) == MH_OK) MH_EnableHook(pDraw);
         if (pDrawIdxInst && MH_CreateHook(pDrawIdxInst, (void*)&hkDrawIndexedInstanced, (void**)&oDrawIndexedInstanced) == MH_OK) MH_EnableHook(pDrawIdxInst);
         if (pOMSetRT && MH_CreateHook(pOMSetRT, (void*)&hkOMSetRenderTargets, (void**)&oOMSetRenderTargets) == MH_OK) MH_EnableHook(pOMSetRT);
+        if (pOMSetBS && MH_CreateHook(pOMSetBS, (void*)&hkOMSetBlendState, (void**)&oOMSetBlendState) == MH_OK) MH_EnableHook(pOMSetBS);
         if (pRSSetVP && MH_CreateHook(pRSSetVP, (void*)&hkRSSetViewports, (void**)&oRSSetViewports) == MH_OK) MH_EnableHook(pRSSetVP);
         if (pClearDSV && MH_CreateHook(pClearDSV, (void*)&hkClearDepthStencilView, (void**)&oClearDepthStencilView) == MH_OK) MH_EnableHook(pClearDSV);
 
@@ -1650,6 +1921,17 @@ void HandleFramePresent(IDXGISwapChain* sc, UINT Flags) {
         // V22.4: Gate global hotkeys strictly on game window foreground focus!
         const bool winFocused = IsMainWindowFocused();
 
+        // V24.2 Hotkey F7: One-Click All-Weather Vanilla vs Mod Benchmark Capture (6 scenarios; falls back to CurrentOnly if console off!)
+        static bool f7DownPrev = false;
+        bool f7Down = winFocused && ((GetAsyncKeyState(VK_F7) & 0x8000) != 0);
+        if (f7Down && !f7DownPrev && !g_weatherCapture.IsActive()) {
+            g_weatherCapture.RefreshConsoleConfigStatus();
+            const CaptureSuiteMode mode = g_weatherCapture.IsConsoleReady()
+                ? CaptureSuiteMode::Quick6 : CaptureSuiteMode::CurrentOnly;
+            g_weatherCapture.StartSuite(mode, g_config, g_overlay.IsVisible(), true, true, 2.0f, 0.65f);
+        }
+        f7DownPrev = f7Down;
+
         // Hotkey F8: Phase-1 DXR 1-frame 3D G-Buffer geometry + Vertex Shader + Matrix dumper!
         static bool f8DownPrev = false;
         bool f8Down = winFocused && ((GetAsyncKeyState(VK_F8) & 0x8000) != 0);
@@ -1695,7 +1977,11 @@ void HandleFramePresent(IDXGISwapChain* sc, UINT Flags) {
             UpdateJRDevoCoopState();
         }
 
-        // Restore unshifted viewport before post-process/overlay if anything left it shifted
+        // Restore unshifted viewport, RT4 blend state & unbiased PS samplers before post-process/overlay
+        RestoreRt4BlendStateIfSwapped(g_context);
+        if (g_usedBiasedSamplerThisPass) {
+            RestoreUnbiasedPSSamplers(g_context);
+        }
         if (g_vpCurrentlyShifted) {
             ReconcileDlssViewports(g_context, false, true);
         }
@@ -1710,43 +1996,74 @@ void HandleFramePresent(IDXGISwapChain* sc, UINT Flags) {
             RunLightingPipelineOnSwapChain(sc, dt);
         }
 
-        // Render ImGui overlay on top of final backbuffer
-        if (g_overlay.IsVisible() && EnsureBackbufferRTV(sc, nullptr)) {
+        // V24.2 All-Weather Auto Benchmark Capture runs BEFORE OverlayUI::Render so ImGui NEVER appears in screenshots!
+        if (g_weatherCapture.IsActive()) {
+            if (g_weatherCapture.ShouldHideMainOverlay() && g_overlay.IsVisible()) {
+                g_overlay.SetVisible(false);
+            }
             g_inInternalCall = true;
-            g_overlay.Render(g_device, g_context, g_bbRTV, g_config, g_tracker, g_stage3GI, g_dlssEngine, g_dxrEngine, g_pipeline, g_smoothedFps);
+            g_weatherCapture.TickFrame(g_device, g_context, sc, g_hwnd, g_config, g_stage3GI, g_dlssEngine, g_smoothedFps);
             g_inInternalCall = false;
+            if (!g_weatherCapture.IsActive() && g_weatherCapture.ConsumeWantRestoreOverlay() && !g_overlay.IsVisible()) {
+                g_overlay.SetVisible(true);
+            }
+        }
+
+        // Render ImGui overlay (or subtle top progress banner during auto-capture — never captured into JPEG!)
+        if (EnsureBackbufferRTV(sc, nullptr)) {
+            if (g_weatherCapture.IsActive()) {
+                g_inInternalCall = true;
+                g_overlay.RenderCaptureBanner(g_context, g_bbRTV, g_weatherCapture);
+                g_inInternalCall = false;
+            } else if (g_overlay.IsVisible()) {
+                g_inInternalCall = true;
+                g_overlay.Render(g_device, g_context, g_bbRTV, g_config, g_tracker, g_stage3GI, g_dlssEngine, g_dxrEngine, g_pipeline, g_weatherCapture, g_smoothedFps);
+                g_inInternalCall = false;
+            }
         }
 
         // Track previous frame's main scene G-Buffer dimensions for mirror/rain-reflection guard
+        // V22.5: Only advance g_smallerGbufFrames when a smaller 4-RTV pass actually ran (pauses/menus never corrupt it!)
         if (g_sawMainGBufThisFrame && g_sceneRenderW >= 640 && g_sceneRenderH >= 360) {
             g_prevMainRenderW = g_sceneRenderW;
             g_prevMainRenderH = g_sceneRenderH;
             g_smallerGbufFrames = 0;
-        } else {
+        } else if (g_sawSmaller4RtvThisFrame) {
             g_smallerGbufFrames = std::min(g_smallerGbufFrames + 1, 10);
         }
         g_sawMainGBufThisFrame = false;
+        g_sawSmaller4RtvThisFrame = false;
 
         // Advance frame trackers & push latest Home menu sliders to Stage-2/3 native shaders (b13) for next frame!
         g_inInternalCall = true;
         if (g_config.enableHardwareDXR) {
             g_dxrEngine.EndFrame();
         }
-        UpdateStage2ConstantBuffer(g_context);
+        // V22.5: Release Stage-3 frame refs FIRST so cleared telemetry/flags immediately propagate to b13!
         g_stage3GI.EndFrameReleaseRefs();
+        UpdateStage2ConstantBuffer(g_context);
         g_isTonemapTargetBound    = false;
         g_isBackbufferBound       = false;
         g_isMainGBufferJitterPass = false;
+        g_isMainGBufferObjMvBound = false;
         g_isMainSceneJitterPass   = false;
         g_vpCurrentlyShifted      = false;
         g_jitterAppliedThisFrame  = false;
         g_dlssFinalBlitAttempted  = false;
         g_sceneDepthTexPtr        = nullptr;
         if (!g_jrdevoDetected) {
+            if (g_stage3GI.RanPreAAPrevFrame()) {
+                g_dlssEngine.ReleaseTargetsIfIdle();
+            }
             g_dlssEngine.BeginFrame(g_config, g_context, g_context1);
         }
         const bool dlssJit = ShouldApplyDlssJitter();
-        g_activeMipLodBias = (!g_jrdevoDetected && dlssJit) ? g_dlssEngine.GetDesiredMipLodBias(g_config) : 0.0f;
+        g_activeMipLodBias = (!g_jrdevoDetected && dlssJit)
+            ? g_dlssEngine.GetDesiredMipLodBias(g_config, g_sceneRenderW, g_sceneRenderH, g_bbW, g_bbH)
+            : 0.0f;
+        if (g_activeMipLodBias >= -0.05f && !g_samplerBiasMap.empty()) {
+            ClearBiasedSamplerCache();
+        }
         g_stage3GI.SetExternalJitterActive(g_jrdevoDetected || dlssJit);
         g_stage3GI.SetSubpixelJitter(dlssJit ? g_dlssEngine.GetJitterX() : 0.0f,
                                      dlssJit ? g_dlssEngine.GetJitterY() : 0.0f,
@@ -1790,9 +2107,14 @@ HRESULT STDMETHODCALLTYPE hkResizeBuffers(IDXGISwapChain* sc, UINT BufferCount, 
     if (sc == g_mainSwapChain) {
         g_inInternalCall = true;
         if (g_context) {
+            RestoreRt4BlendStateIfSwapped(g_context);
+            RestoreUnbiasedPSSamplers(g_context);
             g_context->OMSetRenderTargets(0, nullptr, nullptr);
         }
+        g_isMainGBufferObjMvBound = false;
         g_stage3GI.EndFrameReleaseRefs();
+        g_dlssEngine.ReleaseTargetsIfIdle();
+        ClearBiasedSamplerCache();
         ReleaseBackbufferRTV();
         g_inInternalCall = false;
     }
@@ -1858,6 +2180,7 @@ bool D3D11Hooks::Initialize(const std::wstring& dllDir) {
     g_dllDir = dllDir;
     g_config.LoadFromFile(dllDir + L"\\open_lighting.ini");
     g_tracker.Init(dllDir);
+    g_weatherCapture.Init(dllDir);
 
     if (!g_mhInitialized) {
         if (MH_Initialize() != MH_OK) {
@@ -1872,12 +2195,14 @@ bool D3D11Hooks::Initialize(const std::wstring& dllDir) {
 
 void D3D11Hooks::Shutdown() {
     std::lock_guard<std::mutex> lock(g_hookMutex);
+    g_weatherCapture.Shutdown();
+    g_overlay.Shutdown();
     if (g_mhInitialized) {
         MH_DisableHook(MH_ALL_HOOKS);
         MH_Uninitialize();
         g_mhInitialized = false;
     }
-    g_overlay.Shutdown();
+    ClearRt4BlendCache();
     ClearBiasedSamplerCache();
     ReleaseBackbufferRTV();
     if (g_stage2CB) { g_stage2CB->Release(); g_stage2CB = nullptr; }

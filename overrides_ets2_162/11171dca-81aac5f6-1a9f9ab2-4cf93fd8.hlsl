@@ -121,7 +121,9 @@ PSOut main(PSIn i) {
     float  distFade = saturate(i.viewP.z * (-0.002501) - 0.125) - 1.0;
     float  vanBlend = hasCanAO ? (cb0[9].w * 0.75) : 0.0;
     float  cardKeep = (1.0 + vanBlend * distFade) * lerp(1.0, hasCanAO ? 0.58 : 0.72, folW);
-    float3 finalN   = normalize(macroN + (i.normV - macroN) * cardKeep);
+    float3 blendedN = macroN + (rawN - macroN) * cardKeep;
+    float  bnLen2   = dot(blendedN, blendedN);
+    float3 finalN   = (bnLen2 > 1e-4) ? (blendedN * rsqrt(bnLen2)) : rawN;
 
     float  finalViewZ = i.viewP.z + 2.0 * rawTrans * i.normV.z;
 

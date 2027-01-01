@@ -1,7 +1,8 @@
 #pragma once
-// OpenETS2Lighting V22.4 — Integrated NVIDIA DLAA / DLSS 4 + Self-Developed 6-DOF TAA/TAAU Engine
+// OpenETS2Lighting V22.5 — Integrated NVIDIA DLAA / DLSS 4 + Self-Developed 6-DOF TAA / TAAU / >100% Karis SSAA Engine
 // Built on JRDevo's DlaaProcessor & Clip-Space MVP Medoid architecture (PolyForm Noncommercial License 1.0.0 — Copyright (c) 2026 JRDevo)
-// + Un-Hijackable 32-Pair Per-VB Consensus MV + Pre-Discard Depth Snapshot + Negative Mip LOD Bias + Half-Bandwidth R10G10B10A2/R16F!
+// + V22.5 3-Tier Shader-Isolated MVP Consensus (StaticWorld / Generic Reservoir / Vehicle->Ego) + Anti-Car-Shadow Color-Delta Bias
+// + Automatic 200%/300%/400% Multi-Tap Karis SSAA + 6-DOF TAA + Real AMD FidelityFX RCAS!
 
 #include "config.h"
 #include <d3d11.h>
@@ -15,6 +16,12 @@ namespace ol {
 
 class Stage3GI;
 
+enum class MvpClass : int {
+    Generic     = 0,
+    StaticWorld = 1,
+    Vehicle     = 2
+};
+
 struct MvpDrawKey {
     const void* ib = nullptr;
     const void* vb = nullptr;
@@ -23,36 +30,90 @@ struct MvpDrawKey {
     UINT indexCount = 0;
     UINT startIndex = 0;
     INT  baseVertex = 0;
+    uint64_t hash   = 0;
+
+    void ComputeHash() {
+        uint64_t h = 14695981039346656037ull;
+        auto mix = [&](uint64_t v) {
+            h ^= v;
+            h *= 1099511628211ull;
+        };
+        mix(reinterpret_cast<uintptr_t>(ib));
+        mix(reinterpret_cast<uintptr_t>(vb));
+        mix(((uint64_t)ibOffset << 32) | (uint64_t)vbOffset);
+        mix(((uint64_t)indexCount << 32) | (uint64_t)startIndex);
+        mix((uint64_t)(uint32_t)baseVertex);
+        // Final avalanche so low bits (bucket) & high bits (score) are uniformly distributed
+        h ^= h >> 33;
+        h *= 0xff51afd7ed558ccdull;
+        h ^= h >> 33;
+        h *= 0xc4ceb9fe1a85ec53ull;
+        h ^= h >> 33;
+        hash = (h == 0) ? 1ull : h;
+    }
 
     bool operator==(const MvpDrawKey& o) const {
-        return ib == o.ib && vb == o.vb && ibOffset == o.ibOffset && vbOffset == o.vbOffset &&
+        return hash == o.hash &&
+               ib == o.ib && vb == o.vb && ibOffset == o.ibOffset && vbOffset == o.vbOffset &&
                indexCount == o.indexCount && startIndex == o.startIndex && baseVertex == o.baseVertex;
     }
 };
 
 class DlssEngine {
 public:
-    static constexpr int  kLayers     = 2;   // 0 = world, 1 = cabin
-    static constexpr int  kMaxSlots   = 128; // per layer in GPU buffer
-    static constexpr int  kWorldCap   = 96;  // recorded world candidates per frame (covers static roads/buildings beyond early AI traffic!)
-    static constexpr int  kCabinCap   = 32;  // recorded cabin candidates per frame
-    static constexpr UINT kSlotBytes  = 64;  // 4x4 float4x4 MVP
-    static constexpr UINT kCandBytes  = kLayers * kMaxSlots * kSlotBytes; // 16384 bytes
+    static constexpr int  kLayers          = 2;   // 0 = world, 1 = cabin
+    static constexpr int  kPoolCount       = 4;   // 0 = StaticWorld, 1 = Generic, 2 = Vehicle, 3 = Cabin
+    static constexpr int  kPoolMaxCap      = 64;
+    static constexpr int  kStaticWorldBase = 0;
+    static constexpr int  kStaticWorldCap  = 64;  // dedicated Earth-static pool (roads/terrain/decals/buildings/leaves)
+    static constexpr int  kGenericBase     = 64;
+    static constexpr int  kGenericCap      = 64;  // [0..31] early VB<=2 + [32..63] order-invariant max-hash reservoir!
+    static constexpr int  kVehicleBase     = 128;
+    static constexpr int  kVehicleCap      = 32;  // vehicle draws banned from R_world, routed exclusively to R_ego!
+    static constexpr int  kCabinBase       = 160;
+    static constexpr int  kCabinCap        = 32;  // interior cabin draws
+    static constexpr int  kTotalSlots      = 192; // 192 * 64B = 12288 bytes per ping-pong buffer!
+    static constexpr UINT kSlotBytes       = 64;  // 4x4 float4x4 MVP
+    static constexpr UINT kCandBytes       = kTotalSlots * kSlotBytes;
+    // V23.0 Per-Object 3D Motion Vector Dynamic Table (1..127 priority vehicles, 128..255 chassis/tires/props!)
+    static constexpr int  kDynSlots        = 256; // slot 0 = static/untracked, 1..255 = live dynamic objects
+    static constexpr int  kDynVehEnd       = 128; // [1..127] guaranteed vehicle priority slots
+    static constexpr UINT kDynBytes        = kDynSlots * kSlotBytes;
 
     bool Init(ID3D11Device* device, const std::wstring& dllDir);
     void Shutdown();
     void ResetHistory();
+    void ReleaseTargetsIfIdle();
 
     // Called once per Present to advance Halton(2,3) phase & clear current frame's scratch state
     void BeginFrame(const LightingConfig& cfg, ID3D11DeviceContext* ctx = nullptr, ID3D11DeviceContext1* ctx1 = nullptr);
 
-    // G-Buffer MVP candidate recording (called only during main 4-RTV G-Buffer DrawIndexed, max 48 world + 24 cabin!)
-    bool CanRecordMvp(int layer) const {
-        if (!m_initialized || !m_shadersOK || layer < 0 || layer >= kLayers) return false;
-        const int cap = (layer == 0) ? kWorldCap : kCabinCap;
-        return m_candCount[m_curCandIdx][layer] < cap;
+    // Returns true iff DLSS, Built-in TAA/TAAU, or >100% SSAA+TAA can actually execute this frame
+    bool CanRun(const LightingConfig& cfg, uint32_t renderW = 0, uint32_t renderH = 0,
+                uint32_t outW = 0, uint32_t outH = 0) const;
+
+    // 3-Tier G-Buffer MVP candidate recording (StaticWorld / Generic reservoir / Vehicle / Cabin)
+    bool CanRecordMvp(int layer, MvpClass cls = MvpClass::Generic) const;
+    void RecordMvpCandidate(ID3D11DeviceContext* ctx, int layer, MvpClass cls,
+                            ID3D11Buffer* vsCB0, UINT mvpByteOffset, const MvpDrawKey& key);
+    void RecordMvpCandidate(ID3D11DeviceContext* ctx, int layer,
+                            ID3D11Buffer* vsCB0, UINT mvpByteOffset, const MvpDrawKey& key) {
+        RecordMvpCandidate(ctx, layer, MvpClass::Generic, vsCB0, mvpByteOffset, key);
     }
-    void RecordMvpCandidate(ID3D11DeviceContext* ctx, int layer, ID3D11Buffer* vsCB0, UINT mvpByteOffset, const MvpDrawKey& key);
+
+    // V23.0 Zero-VS-Override Per-Object 3D Motion Vector API (5th G-Buffer RTV o4 + Immutable b11 Table!)
+    bool IsObjMvReady() const {
+        return m_initialized && m_shadersOK && (m_csSolveDynR != nullptr) && (m_objIdTableCB != nullptr);
+    }
+    ID3D11RenderTargetView* BeginGBufferObjIdPass(ID3D11DeviceContext* ctx, uint32_t width, uint32_t height);
+    uint32_t RecordDynamicObjectMvp(ID3D11DeviceContext* ctx, bool isVehicle,
+                                    ID3D11Buffer* vsCB0, UINT mvpByteOffset, const MvpDrawKey& key);
+    void BindObjIdCB(ID3D11DeviceContext* ctx, ID3D11DeviceContext1* ctx1, uint32_t objId);
+    int  GetLastDynCount() const { return m_lastDynCount; }
+    int  GetLastDynMatches() const { return m_lastDynMatches; }
+    ID3D11Texture2D* GetMvTex() const { return m_mvRG16F.tex; }
+    ID3D11Texture2D* GetBiasTex() const { return m_biasR8.tex; }
+    ID3D11Texture2D* GetObjIdTex() const { return m_objIdTex; }
 
     // Track & snapshot ETS2's hardware depth buffer (D32_FLOAT_S8X24_UINT / R32G8X24_TYPELESS) BEFORE DiscardView!
     void NotifySceneDepth(ID3D11Texture2D* hwDepthTex);
@@ -60,7 +121,8 @@ public:
     bool HasHwDepthThisFrame() const { return m_hwDepthSnapOK || (m_frameHwDepthTex != nullptr); }
     bool HasHwDepthSnapThisFrame() const { return m_hwDepthSnapOK; }
     bool HasRecordedAnyMvpThisFrame() const {
-        return (m_candCount[m_curCandIdx][0] > 0) || (m_candCount[m_curCandIdx][1] > 0);
+        return (m_candCount[m_curCandIdx][0] > 0) || (m_candCount[m_curCandIdx][1] > 0) ||
+               (m_candCount[m_curCandIdx][2] > 0) || (m_candCount[m_curCandIdx][3] > 0);
     }
     bool IsSceneDepthResource(const void* res) const {
         return res != nullptr && res == (const void*)m_frameHwDepthTex;
@@ -69,13 +131,15 @@ public:
     uint32_t GetSceneDepthH() const { return m_frameHwDepthH; }
 
     // Current frame sub-pixel viewport shift in render pixels [-0.5, +0.5)
-    bool  IsJitterActive(const LightingConfig& cfg) const;
+    bool  IsJitterActive(const LightingConfig& cfg, uint32_t renderW = 0, uint32_t renderH = 0,
+                         uint32_t outW = 0, uint32_t outH = 0) const;
     float GetJitterX() const { return m_jitterX; }
     float GetJitterY() const { return m_jitterY; }
     float GetPrevJitterX() const { return m_prevJitX; }
     float GetPrevJitterY() const { return m_prevJitY; }
     int   GetEffectivePhases() const { return m_effPhases; }
-    float GetDesiredMipLodBias(const LightingConfig& cfg) const;
+    float GetDesiredMipLodBias(const LightingConfig& cfg, uint32_t renderW = 0, uint32_t renderH = 0,
+                               uint32_t outW = 0, uint32_t outH = 0) const;
 
     // Apply live DLSS preset selection (0=Default, 1='K', 2='J', 3='E', 4='M')
     void SyncPreset(int presetIdx);
@@ -98,14 +162,17 @@ public:
     bool        IsNgxAvailable() const;
     bool        RanThisFrame() const { return m_ranThisFrame; }
     bool        RanTaaThisFrame() const { return m_ranTaaThisFrame; }
+    bool        RanSsaaThisFrame() const { return m_ranSsaaThisFrame; }
     bool        HasEverExecuted() const { return m_dlssFeatureBuilt || m_taaTargetsReady; }
     bool        IsUpscaling() const { return m_renderW > 0 && m_outW > 0 && (m_renderW < m_outW || m_renderH < m_outH); }
+    bool        IsSupersampling() const { return m_renderW > 0 && m_outW > 0 && (m_renderW > m_outW || m_renderH > m_outH); }
     bool        IsAnisotropic1DScale() const { return m_renderW > 0 && m_outW > 0 && m_renderW < m_outW && m_renderH == m_outH; }
     uint32_t    GetRenderW() const { return m_renderW; }
     uint32_t    GetRenderH() const { return m_renderH; }
     uint32_t    GetOutW() const { return m_outW; }
     uint32_t    GetOutH() const { return m_outH; }
     int         GetLastWorldMatches() const { return m_lastWorldMatches; }
+    int         GetLastStaticMatches() const { return m_lastStaticMatches; }
     int         GetLastCabinMatches() const { return m_lastCabinMatches; }
     const char* GetQualityName() const;
     const char* GetPresetName() const;
@@ -124,6 +191,8 @@ private:
     bool CompileShaders();
     bool EnsureCommonTargets(uint32_t renderW, uint32_t renderH, uint32_t outW, uint32_t outH, bool needNgx);
     bool EnsureHwDepthCopy(uint32_t width, uint32_t height, DXGI_FORMAT srcFmt);
+    bool EnsureObjIdTarget(uint32_t width, uint32_t height);
+    void ClearFrameCandState();
     void ReleaseTargets();
 
     ID3D11Device*        m_device      = nullptr;
@@ -134,8 +203,10 @@ private:
     bool                 m_shadersOK   = false;
     bool                 m_prewarmed   = false;
     bool                 m_ngxFeatureFailed = false;
+    int                  m_evalFailStreak = 0;
     bool                 m_ranThisFrame = false;
     bool                 m_ranTaaThisFrame = false;
+    bool                 m_ranSsaaThisFrame = false;
     bool                 m_needReset   = true;
     int                  m_lastPresetIdx = -1;
     int                  m_lastActiveMode = -1;
@@ -155,22 +226,29 @@ private:
     uint32_t m_outH      = 0;
     uint32_t m_lastExecFrame = 0;
     uint32_t m_linZIdx   = 0;
+    uint32_t m_colorInIdx = 0;
     uint32_t m_taaHistIdx = 0;
     bool     m_hasPrevLinZ = false;
+    bool     m_hasPrevColorIn = false;
     bool     m_hasTaaHist  = false;
     bool     m_dlssFeatureBuilt = false;
     bool     m_taaTargetsReady  = false;
 
-    // Ping-pong G-Buffer MVP candidate buffers (for bit-exact clip-space R = MVP_prev * inv(MVP_cur)!)
+    // Ping-pong 3-tier G-Buffer MVP candidate buffers
     ID3D11Buffer*             m_candBuf[2] = {};
     ID3D11ShaderResourceView* m_candSRV[2] = {};
-    MvpDrawKey                m_candKeys[2][kLayers][kMaxSlots] = {};
-    int                       m_candCount[2][kLayers] = {};
+    MvpDrawKey                m_candKeys[2][kPoolCount][kPoolMaxCap] = {};
+    int                       m_candCount[2][kPoolCount] = {};
+    uint64_t                  m_resBucketScore[2][32] = {}; // [0]=StaticWorld [32..63], [1]=Generic [32..63]
+    const void*               m_genVbPtrs[64] = {};
+    int                       m_genVbCnts[64] = {};
+    int                       m_genVbUnique   = 0;
     uint32_t                  m_curCandIdx = 0;
     bool                      m_hasPrevCand = false;
     bool                      m_hasGoodSolve = false;
     int                       m_worldMissHoldRun = 0;
     int                       m_lastWorldMatches = 0;
+    int                       m_lastStaticMatches = 0;
     int                       m_lastCabinMatches = 0;
     bool                      m_loggedPreDiscardSnap = false;
 
@@ -179,6 +257,32 @@ private:
     ID3D11ShaderResourceView*  m_solveSRV = nullptr;
     ID3D11UnorderedAccessView* m_solveUAV = nullptr;
     ID3D11Buffer*              m_solveCB  = nullptr;
+
+    // V23.0 Per-Object 3D Motion Vector GPU Buffers + 5th G-Buffer RTV o4 + Immutable b11 Table
+    ID3D11Buffer*              m_dynMvpBuf[2]  = {};
+    ID3D11ShaderResourceView*  m_dynMvpSRV[2]  = {};
+    MvpDrawKey                 m_dynKeys[2][kDynSlots] = {};
+    int                        m_dynVehNext    = 1;
+    int                        m_dynPropNext   = kDynVehEnd;
+    bool                       m_hasPrevDyn    = false;
+    bool                       m_objIdActiveThisFrame  = false;
+    bool                       m_objIdClearedThisFrame = false;
+    int                        m_lastDynCount   = 0;
+    int                        m_lastDynMatches = 0;
+    ID3D11Buffer*              m_dynMatchBuf   = nullptr;
+    ID3D11ShaderResourceView*  m_dynMatchSRV   = nullptr;
+    ID3D11Buffer*              m_dynSolveBuf   = nullptr;
+    ID3D11ShaderResourceView*  m_dynSolveSRV   = nullptr;
+    ID3D11UnorderedAccessView* m_dynSolveUAV   = nullptr;
+    ID3D11Buffer*              m_objIdTableCB  = nullptr; // Single 64 KB immutable CB (256 x 256B slices for b11!)
+    ID3D11Texture2D*           m_objIdTex      = nullptr; // renderW x renderH R32G32_FLOAT (objId, svPos.z)
+    ID3D11RenderTargetView*    m_objIdRTV      = nullptr;
+    ID3D11ShaderResourceView*  m_objIdSRV      = nullptr;
+    uint32_t                   m_objIdW        = 0;
+    uint32_t                   m_objIdH        = 0;
+    ID3D11Texture2D*           m_dummyFloat2Tex = nullptr;
+    ID3D11ShaderResourceView*  m_dummyFloat2SRV = nullptr;
+    ID3D11ComputeShader*       m_csSolveDynR   = nullptr;
 
     // Hardware Depth Snapshot
     ID3D11Texture2D*          m_frameHwDepthTex = nullptr;
@@ -207,14 +311,14 @@ private:
     ID3D11Texture2D*         m_dummyFloatTex  = nullptr;
     ID3D11ShaderResourceView* m_dummyFloatSRV = nullptr;
 
-    // Render-resolution & Output-resolution GPU textures (V22.4 Half-Bandwidth Formats!)
-    UAVTex m_colorIn;    // renderW x renderH R8G8B8A8_UNORM typed color
+    // Render-resolution & Output-resolution GPU textures
+    UAVTex m_colorIn[2]; // renderW x renderH R8G8B8A8_UNORM ping-pong color (enables anti-car-shadow color-delta bias!)
     UAVTex m_depthR32;   // renderW x renderH R32_FLOAT hardware reversed-Z
     UAVTex m_mvRG16F;    // renderW x renderH R16G16_FLOAT clip-space 6-DOF motion vectors
     UAVTex m_biasR8;     // renderW x renderH R8_UNORM reactive bias mask
-    UAVTex m_linearZ[2]; // renderW x renderH R16_FLOAT ping-pong metric distance (50% bandwidth!)
+    UAVTex m_linearZ[2]; // renderW x renderH R16_FLOAT ping-pong metric distance
     UAVTex m_dlssOut;    // outW x outH R8G8B8A8_UNORM DLAA/DLSS UAV output
-    UAVTex m_taaHist[2]; // outW x outH R10G10B10A2_UNORM ping-pong 6-DOF TAA/TAAU history (50% bandwidth + 10-bit sRGB!)
+    UAVTex m_taaHist[2]; // outW x outH R10G10B10A2_UNORM ping-pong 6-DOF TAA/TAAU/SSAA history
 
     std::string m_statusText = "等待初始化";
 };

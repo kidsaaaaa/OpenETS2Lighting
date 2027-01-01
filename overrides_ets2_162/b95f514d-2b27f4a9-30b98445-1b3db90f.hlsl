@@ -19,6 +19,10 @@ cbuffer OLStage2 : register(b13) {
     float4 ol_p7; // x=p2FoliageVolume, y=elapsedSec, z=hasRoadWorldMatrix, w=p2WaterGlassQuality
 };
 
+cbuffer OLObjMV : register(b11) {
+    float4 ol_objInfo; // V23.0 x=objId (1..255, 0=static/untracked), yzw=reserved
+};
+
 SamplerState s0 : register(s0);
 SamplerState s1 : register(s1);
 SamplerState s2 : register(s2);
@@ -42,6 +46,7 @@ struct PSOut {
     float4 o1 : SV_Target1;
     float4 o2 : SV_Target2;
     uint4  o3 : SV_Target3;
+    float2 o4 : SV_Target4; // V23.0 Per-Object 3D MV tag: (objId, svPos.z)
 };
 
 void PackRGBE(float3 rgb, out uint outX, out uint outY) {
@@ -133,5 +138,6 @@ PSOut main(PSIn i) {
     uint wetPacked = (uint)min(cb0[3].x * 4096.0, 16383.0);
     uint flagBit   = ((uint)cb0[4].x) & 1u;
     o.o3 = uint4(rx, ry, wetPacked << 2, 0x00009f80u | (flagBit << 13));
+    o.o4 = float2(ol_objInfo.x, i.svPos.z);
     return o;
 }

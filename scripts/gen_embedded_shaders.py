@@ -15,6 +15,7 @@ files = [
     ("kEmbedded_stage3_gi_ssr_hlsl", "stage3_gi_ssr.hlsl"),
     ("kEmbedded_ue5_atmosphere_hlsl", "ue5_atmosphere.hlsl"),
     ("kEmbedded_xegtao_vbgi_hlsl", "xegtao_vbgi.hlsl"),
+    ("kEmbedded_pbr_splitsum_ibl_hlsl", "pbr_splitsum_ibl.hlsl"),
     ("kEmbedded_dlss_mv_rcas_hlsl", "dlss_mv_rcas.hlsl"),
 ]
 

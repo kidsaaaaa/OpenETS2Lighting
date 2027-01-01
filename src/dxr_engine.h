@@ -282,7 +282,6 @@ private:
     bool                       m_loggedFirstRun = false;
     uint32_t                   m_discardHitsThisFrame = 0;
     uint32_t                   m_peakInstanceCount = 0;
-    uint32_t                   m_dropLogCount = 0;
     uint32_t                   m_lastInstanceCount = 0;
     uint64_t                   m_lastActiveTris = 0;
 

@@ -90,6 +90,7 @@ $CXXSources = @(
     "$Root\src\dlss_engine.cpp",
     "$Root\src\dxr_engine.cpp",
     "$Root\src\render_pipeline.cpp",
+    "$Root\src\weather_capture.cpp",
     "$Root\src\overlay_ui.cpp",
     "$Root\src\d3d11_hooks.cpp",
     "$Root\src\dxgi_proxy.cpp"
@@ -122,7 +123,7 @@ $OutDll = Join-Path $BuildDir "dxgi.dll"
 Write-Host "[LD ] Linking $OutDll"
 & $ClangXX -target x86_64-w64-mingw32 -shared -static "-Wl,--enable-stdcall-fixup" `
     "$Root\src\dxgi.def" @Objs `
-    -ld3d11 -ld3dcompiler -luser32 -lgdi32 -ldwmapi -ladvapi32 -o $OutDll
+    -ld3d11 -ld3dcompiler -luser32 -lgdi32 -ldwmapi -ladvapi32 -lwindowscodecs -lole32 -loleaut32 -lshell32 -luuid -o $OutDll
 if ($LASTEXITCODE -ne 0) { throw "Failed linking dxgi.dll" }
 
 Write-Host "Built successfully: $OutDll ($( (Get-Item $OutDll).Length ) bytes)"
