@@ -119,7 +119,7 @@ PSOut main(PSIn i) {
     float3 vcol2    = i.color0.xyz * 2.0;
     float3 albedo   = ((baseTex.xyz * cb0[0].xyz) * vcol2) * nmAO;
     float  vanAO    = rawAOH * 2.0;
-    float  finalAO  = lerp(vanAO, pow(saturate(vanAO), 1.0 + 0.32 * folW), folW);
+    float  finalAO  = lerp(vanAO, pow(saturate(vanAO), 1.0 + 0.10 * folW), folW);
     float  effTrans = saturate(lerp(rawTrans, rawTrans * (1.0 + 0.42 * folW), folW));
 
     o.o0 = float4(finalN, finalViewZ);

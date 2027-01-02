@@ -120,7 +120,7 @@ PSOut main(PSIn i) {
     float3 macroN   = normalize(macroVec + 1e-6);
     float  distFade = saturate(i.viewP.z * (-0.002501) - 0.125) - 1.0;
     float  vanBlend = hasCanAO ? (cb0[9].w * 0.75) : 0.0;
-    float  cardKeep = (1.0 + vanBlend * distFade) * lerp(1.0, hasCanAO ? 0.58 : 0.72, folW);
+    float  cardKeep = (1.0 + vanBlend * distFade) * lerp(1.0, hasCanAO ? 0.82 : 0.88, folW);
     float3 blendedN = macroN + (rawN - macroN) * cardKeep;
     float  bnLen2   = dot(blendedN, blendedN);
     float3 finalN   = (bnLen2 > 1e-4) ? (blendedN * rsqrt(bnLen2)) : rawN;
@@ -137,7 +137,7 @@ PSOut main(PSIn i) {
     float3 vcol2    = i.color0.xyz * 2.0;
     float3 albedo   = (recoloredLin * cb0[0].xyz) * vcol2;
     float  vanAO    = hasCanAO ? (rawAOH * 2.0) : cb0[0].w;
-    float  volAO    = hasCanAO ? pow(saturate(vanAO), 1.0 + 0.32 * folW) : vanAO;
+    float  volAO    = hasCanAO ? pow(saturate(vanAO), 1.0 + 0.10 * folW) : vanAO;
     float  finalAO  = lerp(vanAO, volAO, folW);
     float  effTrans = saturate(lerp(rawTrans, rawTrans * (1.0 + 0.42 * folW), folW));
 

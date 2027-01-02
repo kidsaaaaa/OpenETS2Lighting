@@ -13,6 +13,14 @@ cbuffer OLStage2 : register(b13) {
     float4 ol_p2;
     float4 ol_p3;
     float4 ol_p4; // x=fogClear, y=sunScatter, z=stage3Active
+    float4 ol_p5;
+    float4 ol_p6;
+    float4 ol_p7;
+    float4 ol_p8;
+    float4 ol_p9;
+    float4 ol_p10;
+    float4 ol_p11;
+    float4 ol_p12; // V27.3: x=dlssJitterPxX, y=dlssJitterPxY, z=dlssJitterActive(0/1)
 };
 
 Texture2D<float4> g_normDepth  : register(t12);
@@ -33,8 +41,10 @@ float4 main(PSIn i) : SV_Target {
     float normX = i.uv0.x / max(cb0[1].z, 1e-5);
     bool isVanillaSplit = (pSplitPos > 0.01 && (cb0[1].x > 1024.0 || cb0[1].y > 1024.0) && normX < pSplitPos);
 
-    // Exact Prism3D checkerboard/depth reconstruction matching ps_99d7c8e7.asm
+    // Exact Prism3D checkerboard/depth reconstruction matching ps_99d7c8e7.asm + V27.3 DLAA unjitter compensation
     float2 gbufScale = (1.0 / cb0[1].zw) * cb0[1].xy;
+    bool   isMirror  = (cb0[1].x <= 1024.0 && cb0[1].y <= 1024.0);
+    float2 jitUVOff  = (!isMirror && ol_p12.z > 0.5) ? (ol_p12.xy / max(gbufScale, float2(1.0, 1.0))) : float2(0.0, 0.0);
     float2 pxF = gbufScale * i.uv0.xy;
     uint2  pxU = (uint2)pxF;
     int2   pxI = (int2)pxF;
@@ -44,10 +54,10 @@ float4 main(PSIn i) : SV_Target {
     int2   altPx = (int2)(gbufScale * altUV);
 
     float altZ   = g_normDepth.Load(int3(altPx, 0)).w;
-    float3 altPos = float3(altUV * cb0[0].zw * cb0[3].zw + cb0[3].xy, 1.0) * altZ;
+    float3 altPos = float3((altUV - jitUVOff) * cb0[0].zw * cb0[3].zw + cb0[3].xy, 1.0) * altZ;
 
     float curZ   = g_normDepth.Load(int3(pxI, 0)).w;
-    float3 curPos = float3(i.uv0.xy * cb0[0].zw * cb0[3].zw + cb0[3].xy, 1.0) * curZ;
+    float3 curPos = float3((i.uv0.xy - jitUVOff) * cb0[0].zw * cb0[3].zw + cb0[3].xy, 1.0) * curZ;
 
     uint4 packed = g_packedMeta.Load(int3(pxI, 0));
     uint flags   = ((packed.z & 0x03u) << 3) + ((packed.w >> 13) & 0x07u);

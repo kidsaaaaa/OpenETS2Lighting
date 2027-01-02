@@ -110,7 +110,7 @@ float2 EvalRippleLayer(float2 worldXZ, float cellScale, float period, float tSec
 
 float3 ApplyGBufferRainRipples(float3 baseN, float3 viewP,
                                float wetness, float rain, float dist, float roadStr) {
-    float ripFade = 1.0 - smoothstep(9.5, 34.0, dist);
+    float ripFade = 1.0 - smoothstep(7.0, 22.0, dist);
     float ripAmt  = saturate(wetness * 1.60) * saturate(rain) * ripFade * saturate(roadStr);
     if (ripAmt <= 0.005) return baseN;
 

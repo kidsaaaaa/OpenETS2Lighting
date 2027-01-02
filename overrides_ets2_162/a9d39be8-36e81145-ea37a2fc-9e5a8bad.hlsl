@@ -84,7 +84,7 @@ PSOut main(PSIn i) {
     float  cardKeep = 1.0 + vanBlend * distFade;
     // Pull flat 2D card normals more smoothly toward spherical canopy normal when folVol > 0
     // V22.5 Fix: Guard against opposing-card cancellation (macroN + (rawN - macroN) * 0.5 == 0 -> NaN!)
-    cardKeep *= lerp(1.0, hasCanAO ? 0.58 : 0.72, folW);
+    cardKeep *= lerp(1.0, hasCanAO ? 0.82 : 0.88, folW);
     float3 blendedN = macroN + (rawN - macroN) * cardKeep;
     float  bnLen2   = dot(blendedN, blendedN);
     float3 finalN   = (bnLen2 > 1e-4) ? (blendedN * rsqrt(bnLen2)) : rawN;
@@ -102,7 +102,7 @@ PSOut main(PSIn i) {
     float3 vcol2    = i.color0.xyz * 2.0;
     float3 albedo   = (baseTex.xyz * cb0[0].xyz) * vcol2;
     float  vanAO    = hasCanAO ? (rawAOH * 2.0) : cb0[0].w;
-    float  volAO    = hasCanAO ? pow(saturate(vanAO), 1.0 + 0.32 * folW) : vanAO;
+    float  volAO    = hasCanAO ? pow(saturate(vanAO), 1.0 + 0.10 * folW) : vanAO;
     float  finalAO  = lerp(vanAO, volAO, folW);
 
     // Enhanced native backlit translucency packed directly into o3.w bits [0..6] for ETS2 sun lighting pass!

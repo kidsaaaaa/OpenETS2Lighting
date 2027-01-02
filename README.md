@@ -6,23 +6,33 @@
 
 **《欧洲卡车模拟 2 / 美国卡车模拟》(ETS2 / ATS 1.62) 的纯 DirectX 11 次世代实时光影 + 内置 DLSS 4 / 自研 6-DOF TAA 超分单 DLL 融合引擎。**
 
-一个 `dxgi.dll` 代理即可完整接管游戏渲染管线：在 G-Buffer 写入阶段与延迟合成阶段原生增强 **51 个**引擎着色器（覆盖全部 11 个 `def.tonemap` 变体），在色调映射前注入纯 DX11 ReSTIR 路径追踪 + Split-Sum PBR GGX 环境光照 + SVGF 时空降噪 + UE5 物理大气 + OKLab 商业级色彩科学，并在最终缩放 Blit 阶段直接融合 **NVIDIA DLAA / DLSS 4** 与 **自研 6-DOF TAA / TAAU 超分**。无需 Visual Studio，无外部运行时依赖。
+一个 `dxgi.dll` 代理即可完整接管游戏渲染管线：在 G-Buffer 写入阶段与延迟合成阶段原生增强 **51 个**引擎着色器（覆盖全部 11 个 `def.tonemap` 变体），在色调映射前注入纯 DX11 ReSTIR 路径追踪 + Split-Sum PBR GGX 环境光照 + SVGF 时空降噪 + UE5 物理大气 + **ARRI REVEAL 电影级感知 DRT / GT7 ICtCp (MIT)**，并在最终缩放 Blit 阶段直接融合 **NVIDIA DLAA / DLSS 4** 与 **自研 6-DOF TAA / TAAU 超分**。无需 Visual Studio，无外部运行时依赖。
 
-`V25.5` · 51 个内嵌着色器覆盖（11/11 `def.tonemap` 全覆盖）· **100% HLSL `-O3 -WX` 零警告 & 12/12 C++ `-Wall -Wextra` 零警告** · **10.1 ms** 热启动 DXBC 缓存 · 内置 **`F7` 一键全天候原版对比评测套件**
+`V27.6` · 51 个内嵌着色器覆盖（11/11 `def.tonemap` 全覆盖）· **4 大感知 DRT 引擎 + 5 套电影/相机色彩预设 + 实拍叶绿素植被生机可调** · **10.1 ms** 热启动 DXBC 缓存 · 内置 **`F7` 全天候对比 / `Ctrl+F7` 逐帧频闪隔离 / 8 模式 DRT 矩阵验证**
 
 ---
 
-## 核心特性（V25.5）
+## 核心特性（V27.6）
 
-**商业级 OKLab 感知色彩科学 + Split-Sum PBR IBL（V24~V25）**
-- **4 档全天候 OKLab 感知色彩风格**（全 11 个 `def.tonemap` 变体一致覆盖，带 sRGB 色域安全保护，晴/阴/雨/晨昏/夜晚均即时生效）：
-  - `0: 欧洲写实电影`（默认均衡标定） · `1: 纯净相机直出`（中性通透） · `2: 黄金胶片质感`（温暖柯达胶片） · `3: 北欧冷峻电影`（清冷阴郁高反差）
-- **实时 Split-Sum PBR GGX 环境光**（`128×128` BRDF LUT + 5 级预滤波 GGX 立方体贴图 + 漫反射辐照度贴图），彻底替代脆弱的高光估算，让车身清漆、镀铬、雨路反光自然干净
-- **真实 ETS2 阴影图（`g_lightDiff` t10）接入 Stage-3**：精准区分真阳面与真阴影面，彻底消除阴影区误加高光与阴天发灰
-- **进出隧道亮度无缝续接（V25.5）**：在 `6c5eb047` 不绑定 `t12` 且引擎跳过 `99d7c8e7` 的晴天隧道内，自动从 `def.tonemap` 回收实时深度法线并缓存雾效/太阳常量缓冲，彻底解决进出山洞/隧道 1 帧生硬跳亮跳暗
-- **远景 AI 卡车挡风玻璃去白镜跳变（V25.3.1）**：精准识别 80m 外 LOD1 暗色玻璃材质并按夹层玻璃菲涅尔（`F0=0.036`）渲染，根治远处来车挡风由惨白反光突变为透明的穿帮
-- **驾驶室亮度与立体感标定（V25.4.1）**：抬升驾驶室内饰基础采光与 `s3CabinExposure`（默认 `1.22`，24 小时全天候生效），柔和清朗不发死黑，同时守护清晨逆光与黄昏落日层次
-- **一键全天候自动化对比评测（`F7`）**：自动依次切换 6~10 种典型天气/时段并同步截取原版（`F10 关`）与光影（`F10 开`），自动生成左右对比图、总览拼图 `SUMMARY_CONTACT_SHEET.jpg` 与含 FPS / 亮度分位 / 暗部死黑 / 高光裁切的 `report.txt`
+**电影级物理感知 DRT 引擎 + 实拍叶绿素色彩科学（V26~V27.6）**
+- **4 大实时色调映射（DRT）引擎一键热切**（全 11 个 `def.tonemap` 变体一致覆盖）：
+  - `0: ARRI REVEAL 物理感知 DRT（V27 推荐默认）` — 零锁柔光暗部护垫（`0.0 → 0.0` 纯黑不发灰、轮胎/驾驶室暗部丝滑不死黑）+ 解析 Michaelis-Menten 中灰锚定 + 减法色彩密度 + 丝滑高光滚落（全天候 `ClipWht = 0.00%`）
+  - `1: Tony McMapface 48³ 3D LUT`（经典高对比风格）
+  - `2: Cinema AgX`（电影柔和防过曝）
+  - `3: GT7 感知 ICtCp 混合引擎`（SIGGRAPH 2025 MIT，Polyphony Digital）— 40% 逐通道曲线 + 60% ITU-T T.302 ICtCp 感知色相保真，金属车漆与车灯零偏色
+- **5 套电影/相机色彩风格预设**：`0: 欧洲深邃电影` · `1: 纯净日光哈苏 (HNCS)` · `2: 柯达 2383 胶片印片` · `3: 北欧纪实徕卡 (Leica)` · `4: ARRI REVEAL 经典自然（默认）`
+- **物理叶绿素吸蓝校准 + 专属「树木草地生机度 (Foliage Vitality)」滑块**（`0.00 ~ 1.50`，默认 `0.75`，全 4 引擎生效）：基于真实植物叶绿素 a/b 的 440nm 蓝光吸收物理特性滤除树叶灰蓝雾，呈现深翠绒感的新绿（零荧光绿、零串色天空/柏油/车漆），并彻底修复高仰角正午阳光下白桦树自阴影发黑问题
+- **雨天真实积水清晰 SSR 倒影（`s3WetPuddleSSR`）+ 全场景确定性抗微抖**：34 步接触硬化 Hi-Z 积水倒影清晰倒映桥梁、AI 卡车与树影，全场景非路面 SSR 同步改为确定性无随机追踪，兼顾画面稳定与提帧
+- **根治 DLAA/DLSS/TAA 远景湿路频闪（V27.3）**：将当帧精确 Halton 亚像素抖动 `(jx, jy)` 实时注入 Stage-2 延迟合成（`24f840f1`）与远景高度雾（`99d7c8e7`）进行坐标去抖，消除 100~300m 远景湿路 `planeDist` 随帧高度跳变引起的整片频闪
+- **内置三大自动化诊断与评测套件**：
+  - `F7`：全天候原版 vs 光影自动对比截图（6~10 组天气 + `SUMMARY_CONTACT_SHEET.jpg` + `report.txt`）
+  - `Ctrl + F7`：逐帧频闪诊断（连拍 8 帧 + 3 倍热点逐帧放大图 + 7 模块自动二分隔离热力图）
+  - 菜单一键「8 模式 DRT & 色彩风格同帧验证」：同帧连拍 8 套风格并计算精确像素差 `MAE`
+
+**Split-Sum PBR IBL + 隧道无缝续接 + 远景挡风与驾驶室精修（V24~V25）**
+- **实时 Split-Sum PBR GGX 环境光**（`128×128` BRDF LUT + 5 级预滤波 GGX 立方体贴图 + 漫反射辐照度贴图）与 **真实 ETS2 CSM 阴影图（`g_lightDiff` t10）接入 Stage-3**
+- **进出隧道亮度无缝续接（V25.5）**：持久化缓存 `99d7c8e7` 雾效/太阳 CB 并从 `def.tonemap` 回收实时深度法线，根治进出山洞/隧道 1 帧跳亮跳暗
+- **远景 AI 卡车挡风玻璃去白镜跳变（V25.3.1）**与 **驾驶室 24 小时独立亮度标定（`s3CabinExposure` 默认 `1.22`）**
 
 **单 DLL 融合：NVIDIA DLAA / DLSS 4 + 自研 6-DOF TAA / TAAU**
 - 内置 **NVIDIA DLAA / DLSS 4**（RTX 显卡，支持 Preset E / K / J / M，零静态 `.lib` 依赖动态加载 `_nvngx.dll`）与 **自研 6-DOF TAA / TAAU**（全品牌显卡通用，67% 超分仅 **0.68 ms**、100% 原生仅 **0.73 ms**）
@@ -89,6 +99,7 @@
 | :--- | :--- |
 | `F11` / `Home` / `Insert` | 打开 / 关闭中文配置面板 |
 | `F7` | 一键全天候自动化对比截图（自动生成原版 vs 光影对比图 + 体检报告） |
+| `Ctrl + F7` | 一键逐帧频闪诊断（连拍 8 帧 + 3 倍热点逐帧图 + 7 模块自动隔离热力图） |
 | `End` | 循环切换内置抗锯齿 / 超分模式（关 → DLAA → DLSS 4 → 自研 6-DOF TAA/TAAU） |
 | `F10` | 光影总开关，原版 ↔ 插件秒级对比 |
 | `F9` | 着色器热重载（修改 `.hlsl` 后无需重启游戏） |
@@ -155,6 +166,7 @@ bugs/                    已知问题、根因分析与修复记录
 | [Dear ImGui](https://github.com/ocornut/imgui) | MIT | 游戏内中文配置面板 |
 | [MinHook](https://github.com/TsudaKageyu/minhook) | BSD 2-Clause | D3D11 / DXGI 函数钩子 |
 | [Tony McMapface](https://github.com/h3r2tic/tony-mc-mapface) | MIT | 48³ 3D LUT 感知色调映射（`tony_mc_mapface.dds`） |
+| [GT7 Tone Mapping (SIGGRAPH 2025)](https://blog.selfshadow.com/publications/s2025-shading-course/) | MIT | GT7 `GTToneMappingCurveV2` + ITU-T T.302 `ICtCp` 混合色调映射（Copyright (c) 2025 Polyphony Digital Inc.） |
 | [JRDevo ETS2-ATS-DLAA-DLSS-Injection-Mod](https://github.com/JRDevo/ETS2-ATS-DLAA-DLSS-Injection-Mod) | **PolyForm Noncommercial 1.0.0** | `third_party/jrdevo_dlaa/` 与 6-DOF 裁剪空间 MVP Medoid 运动矢量思路（Copyright (c) 2026 JRDevo，见 [LICENSE_JRDEVO_POLYFORM.md](LICENSE_JRDEVO_POLYFORM.md)） |
 | [NVIDIA DLSS / NGX SDK](https://github.com/NVIDIA/DLSS) | NVIDIA RTX SDKs License | 可选编译依赖（本仓库不包含任何 NVIDIA 头文件或二进制文件） |
 | [stb_image](https://github.com/nothings/stb) | Public Domain / MIT | 图像读取 |

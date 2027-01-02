@@ -28,9 +28,9 @@ struct alignas(16) Stage3CBData {
     float worldFlags[4];   // x=hasCapturedFogCB (0/1), y=useUE5Atmo (0/1), z=useVBGI (0/1), w=hasCapturedCamPos (0/1)
     float v20Params[4];    // x=s3DistanceShadows (0..1.5), y=hasRoadViewInB2 (0/1), z=subpixelJitterActive, w=camPosFreshThisFrame
     float jitterParams[4]; // xy=curJitterPx, zw=prevJitterPx (for jitter-compensated SVGF reprojection!)
-    float v23Params[4];    // x=hasRealLightDiff (0/1), y=unifiedWetRoad (1.0), z=s2BlackPoint, w=reserved
+    float v23Params[4];    // x=hasRealLightDiff (0/1), y=unifiedWetRoad (1.0), z=reserved, w=s3WetPuddleSSR (0..1.5)
     float v24Params[4];    // x=usePbrIBL (0/1), y=s3CabinExposure, z=liveWetDeposit, w=liveSunFraction
-    float pad[4];          // Pad to exact 256 bytes (16 float4 constants) for D3D11.1 PSSetConstantBuffers1 alignment!
+    float v26Params[4];    // x=s2ColorProfile (0..4), y=s2WetRoadDarken (0..1.6), z=s2Clarity (0..1), w=s3FogClear (0.2..1.2)
 };
 
 struct alignas(16) PbrIblCBData {
@@ -1822,11 +1822,15 @@ ID3D11ShaderResourceView* Stage3GI::ExecuteBeforeTonemap(ID3D11DeviceContext* ct
     cb.v23Params[0] = useRealLightDiff ? 1.0f : 0.0f;
     cb.v23Params[1] = 1.0f; // V23 unified wet-road physical chain active
     cb.v23Params[2] = 0.0f; // Reserved (s2BlackPoint lives in def.tonemap ol_p5.w)
-    cb.v23Params[3] = 0.0f;
+    cb.v23Params[3] = std::max(0.0f, std::min(1.50f, cfg.s3WetPuddleSSR));
     cb.v24Params[0] = usePbrIBL ? 1.0f : 0.0f;
     cb.v24Params[1] = std::max(0.50f, std::min(2.20f, cfg.s3CabinExposure));
     cb.v24Params[2] = std::max(0.0f, std::min(1.0f, m_liveWetDeposit));
     cb.v24Params[3] = std::max(0.0f, std::min(1.0f, m_liveSunFraction));
+    cb.v26Params[0] = (float)std::max(0, std::min(4, cfg.s2ColorProfile));
+    cb.v26Params[1] = std::max(0.0f, std::min(1.60f, cfg.s2WetRoadDarken));
+    cb.v26Params[2] = std::max(0.0f, std::min(1.0f, cfg.s2Clarity));
+    cb.v26Params[3] = std::max(0.20f, std::min(1.20f, cfg.s3FogClear));
 
     // V22.5: Cache m_stage3CB uploads so consecutive passes with identical passSize/step/histFlag skip Map/Unmap!
     uint32_t lastCBSrcW = 0xFFFFFFFFu, lastCBSrcH = 0xFFFFFFFFu;

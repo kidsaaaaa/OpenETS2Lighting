@@ -1,6 +1,24 @@
 # OpenETS2Lighting 更新日志（Changelog）
 
-> 记录项目从 V1 立项至今（V25.5）的完整演进、关键架构切换、实机踩坑修复、历史备份目录映射与 RTX 4070 性能基准。
+> 记录项目从 V1 立项至今（V27.6）的完整演进、关键架构切换、实机踩坑修复、历史备份目录映射与 RTX 4070 性能基准。
+
+---
+
+## V27.6 — ARRI REVEAL 电影级感知 DRT + GT7 ICtCp (MIT) + 实拍叶绿素植被生机可调 + 零黑树与零远景频闪（2027-01-02）
+- **V27.0 ~ V27.2 洁净室电影级物理感知 DRT 体系 + MIT GT7 ICtCp 引擎（覆盖全部 11 个 `def.tonemap` 变体）**：
+  - 新增 **ARRI REVEAL 风格场景线性感知 DRT**（`ARRI_PerceptualDRT_Linear`）：零锁柔光暗部护垫（`0.0 → 0.0` 纯黑不发灰，轮胎与阴影区 `P05` 从 `3..4` 抬升至 `10..19`、死黑率压降过半）、精确解析 Michaelis-Menten `(sHyp, m2)` 18% 中灰锚定、减法色彩密度、平滑高光滚落（全天候 `ClipWht = 0.00%`）；
+  - 新增 **Polyphony Digital SIGGRAPH 2025 GT7 感知 ICtCp 混合引擎（MIT）**（`GT7_PerceptualICtCp_Linear`，`blendRatio = 0.6`），金属车漆与车灯零偏色；
+  - 完善 5 套高辨识度电影/相机预设：`0: 欧洲深邃电影` / `1: 纯净日光哈苏 (HNCS)` / `2: 柯达 2383 胶片印片` / `3: 北欧纪实徕卡 (Leica)` / `4: ARRI REVEAL 经典自然（默认）`，同步拉齐 `Cinema AgX` 曝光基线；
+  - 沉淀色彩美学研究文档 `docs/Color_Aesthetics_Research_Guide.md`（覆盖 ARRI REVEAL、ACES 2.0、Kodak 2383、Fujifilm、Hasselblad HNCS、Leica 与 GT7 SIGGRAPH 2025）。
+- **V27.2 ~ V27.4 彻底根治雨天远景湿路频闪与边缘微抖**：
+  - **真凶 1（V27.3 逐帧隔离定位）**：主 3D G-Buffer 开启 DLAA/DLSS/TAA 时每帧施加 `±0.49px` Halton 视口抖动 `(jx, jy)`，而全屏延迟合成 `24f840f1` 用未去抖 UV 反算 `viewPos`，在 150~200m 远处放大成 `±18 cm` 高度跳动，导致平面反射 `planarWeight` 每帧狂跳 `±50%`。现于 `d3d11_hooks.cpp` 通过 `ol_p12.xy` 实时传入当帧 `(jx, jy)`，在 `24f840f1` 与远景高度雾 `99d7c8e7` 中做精确去抖 `uvUnjit`，远景湿路频闪从 `27.48%` 彻底归零；
+  - **真凶 2（V27.2 / V27.4）**：移除 `24f840f1` 高频 `pebbleGlint` 与未降噪 `IGN` 偏移、移除 Stage-3 重复涟漪并压稳 7 个 P2.5 路面水波波幅，将 **全场景 Stage-3 SSR**（湿路 + 桥拱/护栏/车身清漆）统一改为确定性零随机追踪，全屏微抖腰斩且小幅提帧。
+- **V27.4 ~ V27.6 实拍级叶绿素植被色彩 + 彻底根治正午白桦黑树**：
+  - 修复高仰角正午阳光下 `eut2.leaves*` 白桦树因 4 层晴天压暗叠加（Stage-3 屏幕空间自阴影 + XeGTAO + `folFloor=0.32` + `pow(albedo, 1.22)`）变黑的问题：基于 G-Buffer 硬件 `leafMeta` 位对半透明树叶放柔自阴影与内芯 AO，地面与卡车阴影保持锐利；
+  - 新增专属菜单滑块 **「树木草地生机度 (Foliage Vitality)」**（`0.00 ~ 1.50`，默认 `0.75`，支持 INI 保存、全 4 引擎实时生效），基于真实植物叶绿素 a/b 440nm 吸蓝物理特性滤除树叶灰蓝雾，呈现深翠欲滴的自然植被色调，对蓝天/柏油/红砖/车漆零串色。
+- **V26.0 ~ V27.3 湿路清晰积水 SSR + 自动化验证工具链升级**：
+  - 升级 Stage-3 Hi-Z 湿路积水倒影（`s3WetPuddleSSR` 滑块，34 步接触硬化追踪），清晰倒映拱桥、卡车与树木；
+  - `WeatherCapture` 新增 **一键 8 模式 DRT & 色彩风格同帧矩阵验证**（含像素差 `MAE`）与 **`Ctrl + F7` 一键逐帧频闪诊断**（零跳帧连拍 8 帧 + 3 倍热点放大图 + 7 级模块自动隔离热力图）。
 
 ---
 

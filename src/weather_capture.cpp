@@ -180,6 +180,15 @@ void WeatherCapture::Init(const std::wstring& dllDir) {
     RefreshConsoleConfigStatus();
 }
 
+void WeatherCapture::ClearFlickerBurstState() {
+    m_burstFrameIdx = 0;
+    m_burstFirstFrame = {};
+    m_burstPrevFrame = {};
+    m_burstSavedFrames.clear();
+    m_burstSumDelta.clear();
+    m_burstMaxDelta.clear();
+}
+
 void WeatherCapture::Shutdown() {
     ReleaseStaging();
     m_state = State::Idle;
@@ -187,6 +196,49 @@ void WeatherCapture::Shutdown() {
     m_reports.clear();
     m_sheetRows.clear();
     m_curModImg = {};
+    m_drtVanillaRef = {};
+    m_drtArriRef = {};
+    m_drtPairLeftImg = {};
+    m_drtPairLeftHdr.clear();
+    m_drtHasPairLeft = false;
+    ClearFlickerBurstState();
+}
+
+void WeatherCapture::ApplyScenarioLook(const Scenario& sc, LightingConfig& cfg) const {
+    if (sc.flickerMask >= 0) {
+        cfg = m_savedCfg;
+        cfg.splitScreenCompare = false;
+        cfg.enabled = true;
+        switch (sc.flickerMask) {
+            case 0: break; // Full ON (exact user settings)
+            case 1: cfg.s3SSRIntensity = 0.0f; cfg.s3WetPuddleSSR = 0.0f; break;
+            case 2: cfg.enableStage3GI = false; break;
+            case 3: cfg.enableP2GbufferMaterials = false; break;
+            case 4: cfg.dlssMode = 0; break;
+            case 5: cfg.enableShaderOverrides = false; break;
+            case 6: cfg.enabled = false; break;
+            default: break;
+        }
+        return;
+    }
+    if (!sc.overrideLook) {
+        cfg.enabled = true;
+        return;
+    }
+    cfg = m_savedCfg;
+    cfg.splitScreenCompare = false;
+    cfg.enabled = sc.forceEnabled;
+    if (sc.tonemapEngine >= 0) {
+        cfg.s2TonemapEngine = sc.tonemapEngine;
+        cfg.s2UseTonyMcMapface = (sc.tonemapEngine == 1);
+    }
+    if (sc.colorProfile >= 0) {
+        cfg.s2ColorProfile = sc.colorProfile;
+    }
+}
+
+void WeatherCapture::RestoreSavedConfig(LightingConfig& cfg) const {
+    cfg = m_savedCfg;
 }
 
 void WeatherCapture::ReleaseStaging() {
@@ -240,8 +292,35 @@ bool WeatherCapture::StartSuite(CaptureSuiteMode mode,
     m_reports.clear();
     m_sheetRows.clear();
     m_curModImg = {};
+    m_drtVanillaRef = {};
+    m_drtArriRef = {};
+    m_drtPairLeftImg = {};
+    m_drtPairLeftHdr.clear();
+    m_drtHasPairLeft = false;
+    ClearFlickerBurstState();
+    m_isDrtMatrix   = (mode == CaptureSuiteMode::DrtMatrix);
+    m_isFlickerDiag = (mode == CaptureSuiteMode::FlickerDiag);
 
-    if (mode == CaptureSuiteMode::CurrentOnly) {
+    if (mode == CaptureSuiteMode::FlickerDiag) {
+        // V27.3: Consecutive-frame flicker capture + amplified temporal heatmap + 7-stage module isolation!
+        m_scenarios.push_back({ "00_full_on",      "00 FULL ON (CURRENT)",    "当前全开(基准)",       false, 12, 0, 0, false, true, -1, -1, 0 });
+        m_scenarios.push_back({ "01_no_ssr",       "01 NO STAGE3 SSR/PUDDLE", "关Stage3 SSR/积水反射", false, 12, 0, 0, false, true, -1, -1, 1 });
+        m_scenarios.push_back({ "02_no_stage3",    "02 NO STAGE3 GI+SSR",     "关整个Stage3 GI/阴影",  false, 12, 0, 0, false, true, -1, -1, 2 });
+        m_scenarios.push_back({ "03_no_p25_mat",   "03 NO P2.5 MATERIALS",    "关P2.5路面/植被材质",   false, 12, 0, 0, false, true, -1, -1, 3 });
+        m_scenarios.push_back({ "04_no_dlaa_taa",  "04 NO DLAA/DLSS/TAA",     "关内置DLAA/TAA与Mip",  false, 12, 0, 0, false, true, -1, -1, 4 });
+        m_scenarios.push_back({ "05_no_overrides", "05 NO STAGE2+P25 SHADER", "关全部原生着色器覆盖",   false, 12, 0, 0, false, true, -1, -1, 5 });
+        m_scenarios.push_back({ "06_vanilla_off",  "06 VANILLA OFF (F10)",    "完全原版画质(F10关)",   false, 12, 0, 0, false, true, -1, -1, 6 });
+    } else if (mode == CaptureSuiteMode::DrtMatrix) {
+        // V27.2: Same-frame 8-mode DRT & Color Profile matrix verification (zero console needed, ~5s!)
+        m_scenarios.push_back({ "00_vanilla_off",       "00 VANILLA OFF",          "原版画质 (F10关)",      false, 12, 0, 0, true, false, -1, -1 });
+        m_scenarios.push_back({ "01_arri_classic",      "01 ARRI REVEAL CLASSIC",  "ARRI REVEAL 经典(默认)", false, 12, 0, 0, true, true,   0,  4 });
+        m_scenarios.push_back({ "02_arri_kodak2383",    "02 ARRI KODAK 2383",      "柯达 2383 胶片印片",     false, 12, 0, 0, true, true,   0,  2 });
+        m_scenarios.push_back({ "03_arri_nordic_leica", "03 ARRI NORDIC LEICA",    "北欧纪实徕卡",           false, 12, 0, 0, true, true,   0,  3 });
+        m_scenarios.push_back({ "04_arri_pure_hncs",    "04 ARRI PURE HNCS",       "纯净日光哈苏",           false, 12, 0, 0, true, true,   0,  1 });
+        m_scenarios.push_back({ "05_gt7_ictcp",         "05 GT7 ICTCP SIGGRAPH25", "GT7 ICtCp 金属车漆",     false, 12, 0, 0, true, true,   3,  4 });
+        m_scenarios.push_back({ "06_tony_mcmapface",    "06 TONY MCMAPFACE LUT",   "Tony 3D LUT 经典",       false, 12, 0, 0, true, true,   1,  4 });
+        m_scenarios.push_back({ "07_cinema_agx",        "07 CINEMA AGX",           "Cinema AgX 电影柔和",    false, 12, 0, 0, true, true,   2,  4 });
+    } else if (mode == CaptureSuiteMode::CurrentOnly) {
         m_scenarios.push_back({ "01_current", "CURRENT SCENE", "当前画面", false, 12, 0, 0 });
     } else {
         m_scenarios.push_back({ "01_noon_clear",   "NOON CLEAR 12:00 W0",   "正午晴天", true, 12,  0, 0 });
@@ -258,26 +337,28 @@ bool WeatherCapture::StartSuite(CaptureSuiteMode mode,
         }
     }
 
-    // Create timestamped output folder: <dllDir>\open_lighting_captures\YYYYMMDD_HHMMSS
+    // Create timestamped output folder: <dllDir>\open_lighting_captures\YYYYMMDD_HHMMSS (or drt_matrix_...)
     std::wstring baseDir = m_dllDir + L"\\open_lighting_captures";
     CreateDirectoryW(baseDir.c_str(), nullptr);
 
     SYSTEMTIME st{};
     GetLocalTime(&st);
-    wchar_t tsBuf[64];
-    swprintf(tsBuf, 64, L"%04u%02u%02u_%02u%02u%02u",
+    wchar_t tsBuf[96];
+    const wchar_t* prefixFmt = m_isFlickerDiag ? L"flicker_diag_%04u%02u%02u_%02u%02u%02u"
+                             : (m_isDrtMatrix  ? L"drt_matrix_%04u%02u%02u_%02u%02u%02u"
+                                               : L"%04u%02u%02u_%02u%02u%02u");
+    swprintf(tsBuf, 96, prefixFmt,
              st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
     m_sessionDirW = baseDir + L"\\" + tsBuf;
     CreateDirectoryW(m_sessionDirW.c_str(), nullptr);
     m_sessionDirUtf8 = WideToUtf8(m_sessionDirW);
 
-    m_savedEnabled       = cfg.enabled;
-    m_savedSplit         = cfg.splitScreenCompare;
+    m_savedCfg           = cfg;
     m_overlayWasVisible  = overlayWasVisible;
     m_wantRestoreOverlay = false;
-    m_includeVanilla     = includeVanilla;
+    m_includeVanilla     = (m_isDrtMatrix || m_isFlickerDiag) ? false : includeVanilla;
     m_saveSingleImages   = saveSingleImages;
-    m_settleWeatherSec   = std::max(1.0f, std::min(6.0f, settleWeatherSec));
+    m_settleWeatherSec   = (m_isDrtMatrix || m_isFlickerDiag) ? 0.30f : std::max(1.0f, std::min(6.0f, settleWeatherSec));
     m_settleVanillaSec   = std::max(0.35f, std::min(3.0f, settleVanillaSec));
     m_curIdx             = 0;
     m_consoleCurrentlyOpen = false;
@@ -288,14 +369,16 @@ bool WeatherCapture::StartSuite(CaptureSuiteMode mode,
     m_postSnapFrames     = 0;
 
     cfg.splitScreenCompare = false;
-    cfg.enabled = true;
+    ApplyScenarioLook(m_scenarios[0], cfg);
 
     m_state = State::WaitHideMenu;
     SetWait(4, 150);
-    m_progressText = "准备开始全天候对比截图...";
+    m_progressText = m_isFlickerDiag ? "准备逐帧抓拍并自动隔离定位远景频闪..."
+                   : (m_isDrtMatrix  ? "准备验证 8 种 DRT 引擎与色彩风格..."
+                                     : "准备开始全天候对比截图...");
     m_lastResultText.clear();
-    Logger::Info("WeatherCapture: Started suite (%zu scenarios, vanilla=%d, wait=%.1fs/%.2fs) -> %s",
-                 m_scenarios.size(), includeVanilla ? 1 : 0, m_settleWeatherSec, m_settleVanillaSec,
+    Logger::Info("WeatherCapture: Started suite (mode=%d, %zu scenarios, vanilla=%d, wait=%.2fs/%.2fs) -> %s",
+                 (int)mode, m_scenarios.size(), m_includeVanilla ? 1 : 0, m_settleWeatherSec, m_settleVanillaSec,
                  m_sessionDirUtf8.c_str());
     return true;
 }
@@ -313,11 +396,16 @@ void WeatherCapture::Abort(LightingConfig& cfg, const char* reason) {
         SendScanKey(0x29, true);
     }
     m_consoleCurrentlyOpen = false;
-    cfg.enabled = m_savedEnabled;
-    cfg.splitScreenCompare = m_savedSplit;
+    RestoreSavedConfig(cfg);
     m_state = State::Idle;
     m_wantRestoreOverlay = m_overlayWasVisible;
     m_curModImg = {};
+    m_drtVanillaRef = {};
+    m_drtArriRef = {};
+    m_drtPairLeftImg = {};
+    m_drtPairLeftHdr.clear();
+    m_drtHasPairLeft = false;
+    ClearFlickerBurstState();
     m_sheetRows.clear();
     m_progressText.clear();
     m_lastResultText = std::string("已中止截图: ") + (reason ? reason : "取消");
@@ -472,6 +560,24 @@ ImageStats WeatherCapture::ComputeImageStats(const CapturedImage& img) {
     st.p50Lum = findPct(0.50);
     st.p95Lum = findPct(0.95);
     return st;
+}
+
+float WeatherCapture::ComputeImageMAE(const CapturedImage& a, const CapturedImage& b) {
+    if (a.w == 0 || a.h == 0 || a.w != b.w || a.h != b.h) return 0.0f;
+    if (a.bgra.size() < (size_t)a.w * a.h * 4u || b.bgra.size() < (size_t)b.w * b.h * 4u) return 0.0f;
+    double sumAbs = 0.0;
+    uint64_t count = 0;
+    for (uint32_t y = 0; y < a.h; y += 2) {
+        const uint8_t* ra = a.bgra.data() + (size_t)y * a.w * 4u;
+        const uint8_t* rb = b.bgra.data() + (size_t)y * b.w * 4u;
+        for (uint32_t x = 0; x < a.w; x += 2) {
+            sumAbs += std::abs((int)ra[x * 4 + 0] - (int)rb[x * 4 + 0])
+                    + std::abs((int)ra[x * 4 + 1] - (int)rb[x * 4 + 1])
+                    + std::abs((int)ra[x * 4 + 2] - (int)rb[x * 4 + 2]);
+            count += 3;
+        }
+    }
+    return (count > 0) ? (float)(sumAbs / (double)count) : 0.0f;
 }
 
 CapturedImage WeatherCapture::ResizeBilinearBGRA(const CapturedImage& src, uint32_t dstW, uint32_t dstH) {
@@ -642,14 +748,229 @@ bool WeatherCapture::SaveBGRAAsJpeg(const std::wstring& path, const CapturedImag
     return true;
 }
 
+void WeatherCapture::FinalizeFlickerBurst(const Scenario& sc, Stage3GI& stage3, DlssEngine& dlss,
+                                          const LightingConfig& cfg, float fps) {
+    const uint32_t w = m_burstFirstFrame.w;
+    const uint32_t h = m_burstFirstFrame.h;
+    const int nDiffs = std::max(1, m_burstFrameIdx - 1);
+    if (w == 0 || h == 0 || m_burstMaxDelta.size() < (size_t)w * h) return;
+
+    m_curReport.modFps   = fps;
+    m_curReport.avgLum   = stage3.GetLiveAvgLum();
+    m_curReport.hasSun   = stage3.HasLiveSun();
+    m_curReport.sunFrac  = stage3.GetLiveSunFraction();
+    m_curReport.rain     = stage3.GetLiveRainLevel();
+    m_curReport.wetDep   = stage3.GetLiveWetDeposit();
+    m_curReport.daylight = stage3.GetLiveDaylight();
+    m_curReport.cabinPct = stage3.GetLiveCabinRatio() * 100.0f;
+    m_curReport.elevDeg  = stage3.GetLiveSunElevDeg();
+    m_curReport.renderW  = stage3.GetCapturedWidth() ? stage3.GetCapturedWidth() : w;
+    m_curReport.renderH  = stage3.GetCapturedHeight() ? stage3.GetCapturedHeight() : h;
+    m_curReport.displayW = w;
+    m_curReport.displayH = h;
+    m_curReport.aaMode   = dlss.RanThisFrame() ? dlss.GetQualityName() : (cfg.dlssMode > 0 ? "Ready" : "Off");
+    m_curReport.modStats = ComputeImageStats(m_burstFirstFrame);
+
+    FlickerStats fs{};
+    uint64_t histMean[512] = {}; // 0.5-step histogram up to 255
+    double sumAll = 0.0, sumTop = 0.0, sumMid = 0.0, sumBot = 0.0;
+    uint64_t cntAll = 0, cntTop = 0, cntMid = 0, cntBot = 0;
+    uint64_t cntGt4 = 0, cntGt10 = 0, cntGt20 = 0, cntMidGt10 = 0;
+    const uint32_t yTopEnd = (h * 30u) / 100u;
+    const uint32_t yBotBeg = (h * 70u) / 100u;
+
+    CapturedImage heatImg{};
+    heatImg.w = w;
+    heatImg.h = h;
+    heatImg.bgra.resize((size_t)w * h * 4u);
+
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            size_t idx = (size_t)y * w + x;
+            float meanD = m_burstSumDelta[idx] / (float)nDiffs;
+            float maxD  = m_burstMaxDelta[idx];
+            sumAll += meanD;
+            cntAll++;
+            int hbin = std::max(0, std::min(511, (int)(meanD * 2.0f + 0.5f)));
+            histMean[hbin]++;
+            if (maxD > 4.0f)  cntGt4++;
+            if (maxD > 10.0f) cntGt10++;
+            if (maxD > 20.0f) cntGt20++;
+
+            if (y < yTopEnd) {
+                sumTop += meanD; cntTop++;
+            } else if (y < yBotBeg) {
+                sumMid += meanD; cntMid++;
+                if (maxD > 10.0f) cntMidGt10++;
+            } else {
+                sumBot += meanD; cntBot++;
+            }
+
+            // Build vivid amplified temporal flicker heatmap overlaid on 30% darkened scene!
+            const uint8_t* sp = &m_burstFirstFrame.bgra[idx * 4u];
+            float br = sp[2] * 0.30f;
+            float bg = sp[1] * 0.30f;
+            float bb = sp[0] * 0.30f;
+            float hr = 0.0f, hg = 0.0f, hb = 0.0f;
+            if (maxD > 2.0f) {
+                float t = std::min(1.0f, (maxD - 2.0f) / 22.0f);
+                if (t < 0.33f) {
+                    float u = t / 0.33f;
+                    hb = 255.0f; hg = 220.0f * u; hr = 0.0f;
+                } else if (t < 0.66f) {
+                    float u = (t - 0.33f) / 0.33f;
+                    hb = 255.0f * (1.0f - u); hg = 255.0f; hr = 255.0f * u;
+                } else {
+                    float u = (t - 0.66f) / 0.34f;
+                    hb = 180.0f * u; hg = 255.0f * (1.0f - 0.75f * u); hr = 255.0f;
+                }
+                float alpha = std::min(0.92f, 0.30f + 0.65f * t);
+                br = br * (1.0f - alpha) + hr * alpha;
+                bg = bg * (1.0f - alpha) + hg * alpha;
+                bb = bb * (1.0f - alpha) + hb * alpha;
+            }
+            uint8_t* dp = &heatImg.bgra[idx * 4u];
+            dp[0] = (uint8_t)std::max(0, std::min(255, (int)(bb + 0.5f)));
+            dp[1] = (uint8_t)std::max(0, std::min(255, (int)(bg + 0.5f)));
+            dp[2] = (uint8_t)std::max(0, std::min(255, (int)(br + 0.5f)));
+            dp[3] = 255;
+        }
+    }
+
+    auto findHistPct = [&](double p) -> float {
+        uint64_t target = (uint64_t)(p * (double)cntAll);
+        uint64_t acc = 0;
+        for (int i = 0; i < 512; ++i) {
+            acc += histMean[i];
+            if (acc >= target) return (float)i * 0.5f;
+        }
+        return 255.0f;
+    };
+    fs.meanDelta  = (cntAll > 0) ? (float)(sumAll / (double)cntAll) : 0.0f;
+    fs.p99Delta   = findHistPct(0.99);
+    fs.p999Delta  = findHistPct(0.999);
+    fs.pctGt4     = (cntAll > 0) ? (float)(100.0 * (double)cntGt4 / (double)cntAll) : 0.0f;
+    fs.pctGt10    = (cntAll > 0) ? (float)(100.0 * (double)cntGt10 / (double)cntAll) : 0.0f;
+    fs.pctGt20    = (cntAll > 0) ? (float)(100.0 * (double)cntGt20 / (double)cntAll) : 0.0f;
+    fs.topMean    = (cntTop > 0) ? (float)(sumTop / (double)cntTop) : 0.0f;
+    fs.midMean    = (cntMid > 0) ? (float)(sumMid / (double)cntMid) : 0.0f;
+    fs.botMean    = (cntBot > 0) ? (float)(sumBot / (double)cntBot) : 0.0f;
+    fs.midPctGt10 = (cntMid > 0) ? (float)(100.0 * (double)cntMidGt10 / (double)cntMid) : 0.0f;
+
+    // Locate hottest 16x16 block (ignoring very edges/HUD corners: x in [5%,95%], y in [8%,88%])
+    const uint32_t bx0 = (w * 5u) / 100u, bx1 = (w * 95u) / 100u;
+    const uint32_t by0 = (h * 8u) / 100u, by1 = (h * 88u) / 100u;
+    uint32_t bestX = w / 2, bestY = h / 2;
+    float bestBlk = -1.0f;
+    for (uint32_t y = by0; y + 16u <= by1; y += 16u) {
+        for (uint32_t x = bx0; x + 16u <= bx1; x += 16u) {
+            float bsum = 0.0f;
+            for (uint32_t dy = 0; dy < 16u; dy += 2u) {
+                for (uint32_t dx = 0; dx < 16u; dx += 2u) {
+                    bsum += m_burstMaxDelta[(size_t)(y + dy) * w + (x + dx)];
+                }
+            }
+            float bavg = bsum / 64.0f;
+            if (bavg > bestBlk) {
+                bestBlk = bavg;
+                bestX = x + 8u;
+                bestY = y + 8u;
+            }
+        }
+    }
+    fs.hotspotX = bestX;
+    fs.hotspotY = bestY;
+    fs.maxBlockDelta = std::max(0.0f, bestBlk);
+    m_curReport.hasFlicker = true;
+    m_curReport.flkStats   = fs;
+
+    // Draw a crisp green target rectangle around the hottest 320x180 region on a copy of firstFrame
+    CapturedImage annotated = m_burstFirstFrame;
+    const uint32_t cropW = std::min(320u, w);
+    const uint32_t cropH = std::min(180u, h);
+    uint32_t rx0 = (bestX > cropW / 2) ? (bestX - cropW / 2) : 0u;
+    uint32_t ry0 = (bestY > cropH / 2) ? (bestY - cropH / 2) : 0u;
+    if (rx0 + cropW > w) rx0 = w - cropW;
+    if (ry0 + cropH > h) ry0 = h - cropH;
+    if (fs.maxBlockDelta > 3.5f) {
+        FillRectBGRA(annotated, rx0, ry0, cropW, 3u, 40, 255, 90);
+        FillRectBGRA(annotated, rx0, ry0 + cropH - 3u, cropW, 3u, 40, 255, 90);
+        FillRectBGRA(annotated, rx0, ry0, 3u, cropH, 40, 255, 90);
+        FillRectBGRA(annotated, rx0 + cropW - 3u, ry0, 3u, cropH, 40, 255, 90);
+    }
+
+    std::wstring wTag(sc.tag.begin(), sc.tag.end());
+    char leftHdr[160], rightHdr[160];
+    snprintf(leftHdr, sizeof(leftHdr), "%s | FPS=%.0f | PEAK=(%u,%u) BLK=%.1f",
+             sc.labelAscii.c_str(), fps, fs.hotspotX, fs.hotspotY, fs.maxBlockDelta);
+    snprintf(rightHdr, sizeof(rightHdr), "FLICKER HEATMAP | MEAN=%.2f P99=%.1f | >4=%.2f%% >10=%.2f%% MID>10=%.2f%%",
+             fs.meanDelta, fs.p99Delta, fs.pctGt4, fs.pctGt10, fs.midPctGt10);
+
+    CapturedImage pair = BuildSideBySideCompare(annotated, heatImg, leftHdr, rightHdr, 960u, 34u);
+    if (m_saveSingleImages) {
+        SaveBGRAAsJpeg(m_sessionDirW + L"\\" + wTag + L"_HEATMAP.jpg", pair, 0.92f);
+    }
+    m_sheetRows.push_back(std::move(pair));
+
+    // For baseline 00_full_on: save 4 consecutive full-res frames + a 3x-zoomed 2x2 pixel-by-pixel hotspot strip!
+    if (m_curIdx == 0 && !m_burstSavedFrames.empty()) {
+        for (size_t fi = 0; fi < m_burstSavedFrames.size(); ++fi) {
+            wchar_t fbuf[32];
+            swprintf(fbuf, 32, L"_f%02zu.jpg", fi);
+            SaveBGRAAsJpeg(m_sessionDirW + L"\\" + wTag + fbuf, m_burstSavedFrames[fi], 0.93f);
+        }
+        if (m_burstSavedFrames.size() >= 4u) {
+            const uint32_t zScale = 3u;
+            const uint32_t tileW = cropW * zScale;
+            const uint32_t tileH = cropH * zScale;
+            const uint32_t hdrH  = 30u;
+            const uint32_t gap   = 4u;
+            CapturedImage grid{};
+            grid.w = tileW * 2u + gap;
+            grid.h = (tileH + hdrH) * 2u + gap;
+            grid.bgra.assign((size_t)grid.w * grid.h * 4u, 255);
+            FillRectBGRA(grid, 0, 0, grid.w, grid.h, 18, 20, 26);
+
+            for (size_t fi = 0; fi < 4u; ++fi) {
+                uint32_t gx = (fi % 2u) * (tileW + gap);
+                uint32_t gy = (uint32_t)(fi / 2u) * (tileH + hdrH + gap);
+                FillRectBGRA(grid, gx, gy, tileW, hdrH, 24, 28, 38);
+                char flbl[96];
+                snprintf(flbl, sizeof(flbl), "FRAME %zu (3X ZOOM) | CROP (%u,%u) %ux%u", fi, rx0, ry0, cropW, cropH);
+                DrawTextBGRA(grid, (int)gx + 10, (int)gy + 8, flbl, 110, 245, 175, 2);
+                const CapturedImage& src = m_burstSavedFrames[fi];
+                for (uint32_t cy = 0; cy < cropH; ++cy) {
+                    const uint8_t* sRow = src.bgra.data() + ((size_t)(ry0 + cy) * src.w + rx0) * 4u;
+                    for (uint32_t sy = 0; sy < zScale; ++sy) {
+                        uint8_t* dRow = grid.bgra.data() + ((size_t)(gy + hdrH + cy * zScale + sy) * grid.w + gx) * 4u;
+                        for (uint32_t cx = 0; cx < cropW; ++cx) {
+                            const uint8_t* px = sRow + (size_t)cx * 4u;
+                            for (uint32_t sx = 0; sx < zScale; ++sx) {
+                                uint8_t* dp = dRow + (size_t)(cx * zScale + sx) * 4u;
+                                dp[0] = px[0]; dp[1] = px[1]; dp[2] = px[2]; dp[3] = 255;
+                            }
+                        }
+                    }
+                }
+            }
+            SaveBGRAAsJpeg(m_sessionDirW + L"\\00_full_on_HOTSPOT_4FRAMES_3X.jpg", grid, 0.94f);
+        }
+    }
+    ClearFlickerBurstState();
+}
+
 void WeatherCapture::WriteReportFile() const {
     std::wstring rptPath = m_sessionDirW + L"\\report.txt";
     FILE* fp = _wfopen(rptPath.c_str(), L"wb");
     if (!fp) return;
 
-    fprintf(fp, "=== OpenETS2Lighting V25.4 Auto Weather Benchmark Report ===\n");
+    const char* hdrTitle = m_isFlickerDiag ? "Frame-by-Frame Flicker & 7-Stage Module Isolation Report"
+                         : (m_isDrtMatrix  ? "DRT & Color Profile Matrix Verification Report"
+                                           : "Auto Weather Benchmark Report");
+    fprintf(fp, "=== OpenETS2Lighting V27.6 %s ===\n", hdrTitle);
     fprintf(fp, "OutputDir: %s\n", m_sessionDirUtf8.c_str());
-    fprintf(fp, "Scenarios: %zu | IncludeVanilla: %d\n\n", m_reports.size(), m_includeVanilla ? 1 : 0);
+    fprintf(fp, "Scenarios: %zu | IncludeVanilla: %d | DrtMatrix: %d | FlickerDiag: %d\n\n",
+            m_reports.size(), m_includeVanilla ? 1 : 0, m_isDrtMatrix ? 1 : 0, m_isFlickerDiag ? 1 : 0);
 
     for (const auto& r : m_reports) {
         fprintf(fp, "[%s] %s (%s)\n", r.sc.tag.c_str(), r.sc.labelAscii.c_str(), r.sc.labelCn.c_str());
@@ -657,9 +978,21 @@ void WeatherCapture::WriteReportFile() const {
                 r.avgLum, r.hasSun ? 1 : 0, r.sunFrac, r.rain, r.wetDep, r.daylight, r.cabinPct, r.elevDeg);
         fprintf(fp, "  Resolution: render=%ux%u -> display=%ux%u | AA=%s\n",
                 r.renderW, r.renderH, r.displayW, r.displayH, r.aaMode.c_str());
-        fprintf(fp, "  MOD  (ON) : FPS=%5.1f | MeanLum=%5.1f | P05=%5.1f P50=%5.1f P95=%5.1f | CrushBlk=%4.2f%% ClipWht=%4.2f%%\n",
+        fprintf(fp, "  CAPTURE   : FPS=%5.1f | MeanLum=%5.1f | P05=%5.1f P50=%5.1f P95=%5.1f | CrushBlk=%4.2f%% ClipWht=%4.2f%%\n",
                 r.modFps, r.modStats.meanLum, r.modStats.p05Lum, r.modStats.p50Lum, r.modStats.p95Lum,
                 r.modStats.crushBlackPct, r.modStats.clipWhitePct);
+        if (r.hasDrtDiff) {
+            fprintf(fp, "  PIXEL_DIFF: MAE_vs_Vanilla=%5.2f/255 | MAE_vs_ARRI_Classic=%5.2f/255 (non-zero proves shader change took effect!)\n",
+                    r.maeVsVanilla, r.maeVsArri);
+        }
+        if (r.hasFlicker) {
+            fprintf(fp, "  FLICKER   : MeanDelta=%.3f | P99=%.2f P99.9=%.2f | >4=%.3f%% >10=%.3f%% >20=%.3f%%\n",
+                    r.flkStats.meanDelta, r.flkStats.p99Delta, r.flkStats.p999Delta,
+                    r.flkStats.pctGt4, r.flkStats.pctGt10, r.flkStats.pctGt20);
+            fprintf(fp, "  BANDS     : Top(0-30%%)=%.3f | Mid(30-70%%,DistantRoad)=%.3f (Mid>10=%.3f%%) | Bot(70-100%%)=%.3f | Peak=(%u,%u) BlkMax=%.2f\n",
+                    r.flkStats.topMean, r.flkStats.midMean, r.flkStats.midPctGt10, r.flkStats.botMean,
+                    r.flkStats.hotspotX, r.flkStats.hotspotY, r.flkStats.maxBlockDelta);
+        }
         if (r.hasVanilla) {
             fprintf(fp, "  VAN (OFF) : FPS=%5.1f | MeanLum=%5.1f | P05=%5.1f P50=%5.1f P95=%5.1f | CrushBlk=%4.2f%% ClipWht=%4.2f%%\n",
                     r.vanFps, r.vanStats.meanLum, r.vanStats.p05Lum, r.vanStats.p50Lum, r.vanStats.p95Lum,
@@ -670,6 +1003,20 @@ void WeatherCapture::WriteReportFile() const {
                     r.modStats.clipWhitePct - r.vanStats.clipWhitePct);
         }
         fprintf(fp, "\n");
+    }
+
+    if (m_isFlickerDiag && m_reports.size() >= 2u && m_reports[0].hasFlicker) {
+        const auto& base = m_reports[0].flkStats;
+        fprintf(fp, "=== AUTO CULPRIT ISOLATION SUMMARY (vs 00_full_on: Mid>10=%.3f%%, P99=%.2f, BlkMax=%.2f) ===\n",
+                base.midPctGt10, base.p99Delta, base.maxBlockDelta);
+        for (size_t i = 1; i < m_reports.size(); ++i) {
+            const auto& r = m_reports[i];
+            if (!r.hasFlicker) continue;
+            float dropMid = (base.midPctGt10 > 1e-4f) ? (100.0f * (base.midPctGt10 - r.flkStats.midPctGt10) / base.midPctGt10) : 0.0f;
+            float dropP99 = (base.p99Delta > 1e-4f)   ? (100.0f * (base.p99Delta - r.flkStats.p99Delta) / base.p99Delta) : 0.0f;
+            fprintf(fp, "  %-18s : Mid>10=%6.3f%% (%+6.1f%% drop) | P99=%5.2f (%+6.1f%% drop) | BlkMax=%5.2f\n",
+                    r.sc.tag.c_str(), r.flkStats.midPctGt10, dropMid, r.flkStats.p99Delta, dropP99, r.flkStats.maxBlockDelta);
+        }
     }
     fclose(fp);
 }
@@ -684,18 +1031,22 @@ void WeatherCapture::FinishScenarioAndAdvance(LightingConfig& cfg, Stage3GI& sta
         return;
     }
 
-    cfg.enabled = true;
-    stage3.ResetHistory();
+    const auto& nextSc = m_scenarios[(size_t)m_curIdx];
+    ApplyScenarioLook(nextSc, cfg);
+    if (!m_isDrtMatrix) {
+        stage3.ResetHistory();
+    }
     dlss.ResetHistory();
 
-    const auto& nextSc = m_scenarios[(size_t)m_curIdx];
+    m_curReport = {};
+    m_curReport.sc = nextSc;
     m_state = nextSc.useConsole ? State::ConsoleOpenDown : State::SettleMod;
     m_settleElapsed = 0;
     m_settleStartMs = GetTickCount64();
     m_snappedMid = false;
     m_snappedPreCap = false;
     m_postSnapFrames = 0;
-    SetWait(2, 80);
+    SetWait(2, 60);
 }
 
 void WeatherCapture::TickFrame(ID3D11Device* device,
@@ -744,8 +1095,8 @@ void WeatherCapture::TickFrame(ID3D11Device* device,
         if (sc.useConsole) {
             m_state = State::ConsoleOpenDown;
         } else {
-            cfg.enabled = true;
-            stage3.ResetHistory();
+            ApplyScenarioLook(sc, cfg);
+            if (!m_isDrtMatrix) stage3.ResetHistory();
             dlss.ResetHistory();
             m_state = State::SettleMod;
         }
@@ -753,23 +1104,41 @@ void WeatherCapture::TickFrame(ID3D11Device* device,
     }
 
     if (m_state == State::Finalize) {
+        if (m_isDrtMatrix && m_drtHasPairLeft && m_drtPairLeftImg.w > 0) {
+            CapturedImage row = BuildSideBySideCompare(m_drtPairLeftImg, m_drtPairLeftImg,
+                                                       m_drtPairLeftHdr, m_drtPairLeftHdr, 960u, 34u);
+            m_sheetRows.push_back(std::move(row));
+            m_drtHasPairLeft = false;
+        }
         if (m_sheetRows.size() >= 2u) {
             CapturedImage sheet = BuildContactSheet(m_sheetRows);
-            SaveBGRAAsJpeg(m_sessionDirW + L"\\SUMMARY_CONTACT_SHEET.jpg", sheet, 0.90f);
+            std::wstring sheetName = m_isFlickerDiag ? L"\\SUMMARY_FLICKER_DIAG.jpg" : L"\\SUMMARY_CONTACT_SHEET.jpg";
+            SaveBGRAAsJpeg(m_sessionDirW + sheetName, sheet, 0.90f);
         }
         WriteReportFile();
 
         m_lastOutputDirW    = m_sessionDirW;
         m_lastOutputDirUtf8 = m_sessionDirUtf8;
-        cfg.enabled            = m_savedEnabled;
-        cfg.splitScreenCompare = m_savedSplit;
+        RestoreSavedConfig(cfg);
         m_wantRestoreOverlay   = m_overlayWasVisible;
         m_state                = State::Idle;
         m_sheetRows.clear();
         m_curModImg = {};
+        m_drtVanillaRef = {};
+        m_drtArriRef = {};
+        m_drtPairLeftImg = {};
+        m_drtPairLeftHdr.clear();
+        m_drtHasPairLeft = false;
+        ClearFlickerBurstState();
 
         char doneBuf[256];
-        snprintf(doneBuf, sizeof(doneBuf), "全部 %zu 组天气对比截图已完成! (含总览拼图 + report.txt)", m_reports.size());
+        if (m_isFlickerDiag) {
+            snprintf(doneBuf, sizeof(doneBuf), "逐帧频闪诊断完成! (%zu组隔离热力图 + 3倍局部逐帧放大图 + report.txt)", m_reports.size());
+        } else if (m_isDrtMatrix) {
+            snprintf(doneBuf, sizeof(doneBuf), "全部 %zu 种 DRT/色彩风格同帧验证已完成! (含 2x4 总览拼图 + 像素差 report.txt)", m_reports.size());
+        } else {
+            snprintf(doneBuf, sizeof(doneBuf), "全部 %zu 组天气对比截图已完成! (含总览拼图 + report.txt)", m_reports.size());
+        }
         m_lastResultText = doneBuf;
         m_progressText.clear();
         Logger::Info("WeatherCapture: Completed %zu scenarios -> %s", m_reports.size(), m_lastOutputDirUtf8.c_str());
@@ -851,11 +1220,34 @@ void WeatherCapture::TickFrame(ID3D11Device* device,
             break;
 
         case State::SettleMod: {
-            cfg.enabled = true;
+            ApplyScenarioLook(sc, cfg);
             m_settleElapsed++;
             const ULONGLONG nowMs = GetTickCount64();
             if (m_settleStartMs == 0 || nowMs < m_settleStartMs) m_settleStartMs = nowMs;
             const float elapsedSec = (float)(nowMs - m_settleStartMs) * 0.001f;
+
+            if (m_isFlickerDiag) {
+                snprintf(progBuf, sizeof(progBuf), "[%d/%zu] 频闪隔离: %s (稳定中...)",
+                         m_curIdx + 1, m_scenarios.size(), sc.labelCn.c_str());
+                m_progressText = progBuf;
+                if (elapsedSec >= 0.28f && m_settleElapsed >= 10) {
+                    ClearFlickerBurstState();
+                    m_burstTargetFrames = 8;
+                    m_state = State::CaptureFlickerBurst;
+                }
+                break;
+            }
+
+            if (m_isDrtMatrix) {
+                snprintf(progBuf, sizeof(progBuf), "[%d/%zu] DRT验证: %s (等待画面稳定...)",
+                         m_curIdx + 1, m_scenarios.size(), sc.labelCn.c_str());
+                m_progressText = progBuf;
+                if (elapsedSec >= 0.35f && m_settleElapsed >= 10) {
+                    m_state = State::CaptureMod;
+                }
+                break;
+            }
+
             const float baseTargetSec = sc.useConsole ? m_settleWeatherSec : std::min(0.60f, m_settleWeatherSec);
             const int minFrames = sc.useConsole ? 30 : 16;
 
@@ -868,7 +1260,7 @@ void WeatherCapture::TickFrame(ID3D11Device* device,
             // Smart rain arrival guard: if this is a rain scenario and rain is still ramping up,
             // extend wait by up to +1.5s until rain telemetry arrives so we never shoot a dry "rain" frame!
             const bool waitingRainRamp = (sc.useConsole && sc.weather == 1 && stage3.GetLiveRainLevel() < 0.25f);
-            const float effectiveTargetSec = waitingRainRamp ? (baseTargetSec + 1.5f) : baseTargetSec;
+            const float effectiveTargetSec = waitingRainRamp ? (baseTargetSec + 2.5f) : baseTargetSec;
 
             if (!m_snappedPreCap) {
                 if (waitingRainRamp && elapsedSec >= baseTargetSec) {
@@ -897,6 +1289,49 @@ void WeatherCapture::TickFrame(ID3D11Device* device,
             break;
         }
 
+        case State::CaptureFlickerBurst: {
+            ApplyScenarioLook(sc, cfg);
+            snprintf(progBuf, sizeof(progBuf), "[%d/%zu] 频闪抓拍: %s (第 %d/%d 连续帧)",
+                     m_curIdx + 1, m_scenarios.size(), sc.labelCn.c_str(),
+                     m_burstFrameIdx + 1, m_burstTargetFrames);
+            m_progressText = progBuf;
+
+            CapturedImage frameImg;
+            if (ReadbackBackbuffer(device, ctx, swapChain, frameImg) && frameImg.w > 0 && frameImg.h > 0) {
+                if (m_burstFrameIdx == 0) {
+                    m_burstFirstFrame = frameImg;
+                    m_burstPrevFrame  = frameImg;
+                    m_burstSumDelta.assign((size_t)frameImg.w * frameImg.h, 0.0f);
+                    m_burstMaxDelta.assign((size_t)frameImg.w * frameImg.h, 0.0f);
+                } else if (frameImg.w == m_burstPrevFrame.w && frameImg.h == m_burstPrevFrame.h) {
+                    const size_t nPx = (size_t)frameImg.w * frameImg.h;
+                    const uint8_t* a = m_burstPrevFrame.bgra.data();
+                    const uint8_t* b = frameImg.bgra.data();
+                    for (size_t i = 0; i < nPx; ++i) {
+                        float d = (float)(std::abs((int)a[i * 4 + 0] - (int)b[i * 4 + 0])
+                                        + std::abs((int)a[i * 4 + 1] - (int)b[i * 4 + 1])
+                                        + std::abs((int)a[i * 4 + 2] - (int)b[i * 4 + 2])) * (1.0f / 3.0f);
+                        m_burstSumDelta[i] += d;
+                        if (d > m_burstMaxDelta[i]) m_burstMaxDelta[i] = d;
+                    }
+                    m_burstPrevFrame = frameImg;
+                }
+                if (m_curIdx == 0 && m_burstSavedFrames.size() < 4u) {
+                    m_burstSavedFrames.push_back(std::move(frameImg));
+                }
+                m_burstFrameIdx++;
+            } else {
+                // If readback transiently fails, bail out of this burst gracefully
+                m_burstFrameIdx = m_burstTargetFrames;
+            }
+
+            if (m_burstFrameIdx >= m_burstTargetFrames) {
+                FinalizeFlickerBurst(sc, stage3, dlss, cfg, fps);
+                FinishScenarioAndAdvance(cfg, stage3, dlss);
+            }
+            break;
+        }
+
         case State::CaptureMod: {
             CapturedImage modImg;
             if (ReadbackBackbuffer(device, ctx, swapChain, modImg)) {
@@ -917,10 +1352,42 @@ void WeatherCapture::TickFrame(ID3D11Device* device,
                 m_curReport.modStats = ComputeImageStats(modImg);
 
                 std::wstring wTag(sc.tag.begin(), sc.tag.end());
-                if (m_saveSingleImages || !m_includeVanilla) {
-                    SaveBGRAAsJpeg(m_sessionDirW + L"\\" + wTag + L"_MOD.jpg", modImg, 0.92f);
+                if (m_isDrtMatrix) {
+                    if (m_saveSingleImages) {
+                        SaveBGRAAsJpeg(m_sessionDirW + L"\\" + wTag + L".jpg", modImg, 0.92f);
+                    }
+                    if (m_curIdx == 0) {
+                        m_drtVanillaRef = modImg;
+                    } else if (m_curIdx == 1) {
+                        m_drtArriRef = modImg;
+                    }
+                    m_curReport.hasDrtDiff = true;
+                    m_curReport.maeVsVanilla = (m_drtVanillaRef.w > 0) ? ComputeImageMAE(modImg, m_drtVanillaRef) : 0.0f;
+                    m_curReport.maeVsArri    = (m_drtArriRef.w > 0)    ? ComputeImageMAE(modImg, m_drtArriRef)    : 0.0f;
+
+                    char hdr[160];
+                    snprintf(hdr, sizeof(hdr), "%s | LUM=%.0f P05=%.0f P95=%.0f | dVAN=%.1f dARRI=%.1f",
+                             sc.labelAscii.c_str(), m_curReport.modStats.meanLum,
+                             m_curReport.modStats.p05Lum, m_curReport.modStats.p95Lum,
+                             m_curReport.maeVsVanilla, m_curReport.maeVsArri);
+                    if (!m_drtHasPairLeft) {
+                        m_drtPairLeftImg = std::move(modImg);
+                        m_drtPairLeftHdr = hdr;
+                        m_drtHasPairLeft = true;
+                    } else {
+                        CapturedImage row = BuildSideBySideCompare(m_drtPairLeftImg, modImg,
+                                                                   m_drtPairLeftHdr, hdr, 960u, 34u);
+                        m_sheetRows.push_back(std::move(row));
+                        m_drtPairLeftImg = {};
+                        m_drtPairLeftHdr.clear();
+                        m_drtHasPairLeft = false;
+                    }
+                } else {
+                    if (m_saveSingleImages || !m_includeVanilla) {
+                        SaveBGRAAsJpeg(m_sessionDirW + L"\\" + wTag + L"_MOD.jpg", modImg, 0.92f);
+                    }
+                    m_curModImg = std::move(modImg);
                 }
-                m_curModImg = std::move(modImg);
             }
             if (m_includeVanilla) {
                 cfg.enabled = false;
@@ -966,7 +1433,7 @@ void WeatherCapture::TickFrame(ID3D11Device* device,
                 snprintf(leftHdr, sizeof(leftHdr), "VANILLA (OFF) | %s | FPS=%.0f | LUM=%.0f BLK=%.1f%% WHT=%.1f%%",
                          sc.labelAscii.c_str(), m_curReport.vanFps, m_curReport.vanStats.meanLum,
                          m_curReport.vanStats.crushBlackPct, m_curReport.vanStats.clipWhitePct);
-                snprintf(rightHdr, sizeof(rightHdr), "V25.4 (ON) | FPS=%.0f | LUM=%.0f SUN=%.0f%% RAIN=%.0f%% ELEV=%.0f | %s",
+                snprintf(rightHdr, sizeof(rightHdr), "V27.6 (ON) | FPS=%.0f | LUM=%.0f SUN=%.0f%% RAIN=%.0f%% ELEV=%.0f | %s",
                          m_curReport.modFps, m_curReport.modStats.meanLum,
                          m_curReport.sunFrac * 100.0f, m_curReport.rain * 100.0f, m_curReport.elevDeg,
                          m_curReport.aaMode.c_str());

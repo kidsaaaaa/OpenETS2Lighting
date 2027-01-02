@@ -18,6 +18,8 @@ cbuffer OLStage2 : register(b13) {
     float4 ol_p8;  // V24.0: x=liveSunFraction, y=validFlag(1.0), z=s2MirrorBalance, w=s2NightExposure
     float4 ol_p9;  // V24.0: x=s2Shadows, y=s2Highlights, z=s2Whites, w=s2Vibrance
     float4 ol_p10; // V24.0: x=liveWetDeposit(0..1), y=liveDaylight(0..1), z=s2DynamicContrast, w=p2WetGlossAA
+    float4 ol_p11; // V25.3: x=s2Clarity, y=s2ColorProfile, z=liveRain, w=liveSunElevNorm
+    float4 ol_p12; // V27.3: x=dlssJitterPxX, y=dlssJitterPxY, z=dlssJitterActive(0/1), w=0
 };
 
 // V20.0 Live Earth World Camera CB0 (captured from 1d656a5d/a761133a: ol_camCB[0].xyz = camWorldPos in meters)
@@ -119,7 +121,7 @@ float3 MultiBounceAO(float ao, float3 albedo) {
 
 // Fast 6-tap Cache-Coherent Vogel-Spiral Contact AO directly on Prism3D linear depth & bumped normals (t12)
 // Zero temporal ghosting & runs BEFORE HUD/UI/mirrors!
-float ComputeFastContactAO(int2 px, float3 viewPos, float3 viewN, float2 gbufScale, int2 texDims, float aoStrength) {
+float ComputeFastContactAO(int2 px, float3 viewPos, float3 viewN, float2 gbufScale, int2 texDims, float aoStrength, float2 jitterPx) {
     if (aoStrength <= 0.005) return 1.0;
     float dist = abs(viewPos.z);
     if (dist < 0.05 || dist > 165.0) return 1.0;
@@ -146,7 +148,7 @@ float ComputeFastContactAO(int2 px, float3 viewPos, float3 viewN, float2 gbufSca
         float sz = g_normDepth.Load(int3(spx, 0)).w;
         if (abs(sz) < 0.01) continue;
 
-        float2 suv  = ((float2)spx + 0.5) / gbufScale;
+        float2 suv  = ((float2)spx + 0.5 - jitterPx) / gbufScale;
         float3 spos = float3(suv * cb0[0].zw * cb0[3].zw + cb0[3].xy, 1.0) * sz;
         float3 diff = spos - viewPos;
         float  d2   = dot(diff, diff);
@@ -209,6 +211,13 @@ float4 main(PSIn i) : SV_Target {
     g_normDepth.GetDimensions(texW, texH);
     int2 texDims = int2(texW, texH);
 
+    // V27.3 Root Fix for Distant Wet-Road Flicker under DLAA/DLSS/TAA:
+    // Main G-Buffer was rasterized with viewport TopLeft += (jx, jy); fullscreen compose runs unshifted.
+    // Subtracting jitterPx/gbufScale recovers the EXACT unjittered screen ray for viewPos, eliminating the
+    // +/-0.18m vertical elevation oscillation in planeDist = |dot(cb0[9], viewPos)| on 100..300m distant roads!
+    float2 jitterPx = (hasOL && !isMirror && ol_p12.z > 0.5) ? ol_p12.xy : float2(0.0, 0.0);
+    float2 uvUnjit  = i.uv0.xy - (jitterPx / max(gbufScale, float2(1.0, 1.0)));
+
     float4 normDepth = g_normDepth.Load(int3(px, 0));
     float3 viewN = normDepth.xyz;
     float  viewZ = normDepth.w;
@@ -216,7 +225,7 @@ float4 main(PSIn i) : SV_Target {
     float3 dNdxQ = ddx_fine(viewN);
     float3 dNdyQ = ddy_fine(viewN);
     float  specAAVar24 = saturate((dot(dNdxQ, dNdxQ) + dot(dNdyQ, dNdyQ)) * 0.24);
-    float3 viewPos = float3(i.uv0.xy * cb0[0].zw * cb0[3].zw + cb0[3].xy, 1.0) * viewZ;
+    float3 viewPos = float3(uvUnjit * cb0[0].zw * cb0[3].zw + cb0[3].xy, 1.0) * viewZ;
 
     float4 specGloss = g_specGloss.Load(int3(px, 0));
     float3 specColor = specGloss.rgb;
@@ -277,12 +286,16 @@ float4 main(PSIn i) : SV_Target {
     //     bright birch AND autumn yellow/orange leaves while leaving RGBE signs/truckpaint & greenish wet asphalt 100% intact!
     float  ambLum      = Luma(cb0[2].xyz);
     float  dayFactor   = smoothstep(0.055, 0.220, ambLum);
-    float3 albedo      = pow(max(rawAlbedo, 1e-4), pAlbedoExp);
+    float  leafMetaPre = ((packed.w & 0x7Fu) != 0u) ? 1.0 : 0.0;
+    float  effAlbExp   = lerp(pAlbedoExp, min(pAlbedoExp, 1.03), leafMetaPre);
+    float3 albedo      = pow(max(rawAlbedo, 1e-4), effAlbExp);
     float  albedoLum   = Luma(albedo);
     float  noRgbe      = (packed.x == 0u && (packed.y & 0x1Fu) == 0u) ? 1.0 : 0.0;
+    float  pFolVit     = (hasOL && ol_p8.y > 0.5) ? clamp(ol_p12.w, 0.0, 1.50) : 0.75;
     float  leafMask    = saturate((albedo.g - albedo.b) * 2.5) * smoothstep(0.0, 0.14, albedo.g - albedo.r * 0.72)
                        * (1.0 - smoothstep(0.14, 0.28, albedoLum)) * dayFactor;
-    float3 naturalLeaf = lerp(albedoLum.xxx, albedo, 0.78) * float3(0.80, 0.92, 0.85);
+    float3 naturalLeaf = lerp(albedoLum.xxx, albedo, lerp(0.78, 1.00, saturate(pFolVit * 0.85)))
+                       * lerp(float3(0.80, 0.92, 0.85), float3(0.82, 1.06, 0.64), saturate(pFolVit * 0.75));
     albedo = lerp(albedo, naturalLeaf, leafMask * saturate(pFoliageNat) * noRgbe);
 
     float  cMaxA      = max(albedo.r, max(albedo.g, albedo.b));
@@ -299,7 +312,7 @@ float4 main(PSIn i) : SV_Target {
                         * (1.0 - smoothstep(0.34, 0.46, albedoLum)) * 1.40) * (1.0 - leafMeta);
     float  foliageSpecMask = saturate(max(leafMeta, max(leafMask, leafTint * leafLumG * leafGlossG) * (1.0 - roadLike))) * noRgbe;
 
-    float gtao = ComputeFastContactAO(px, viewPos, viewN, gbufScale, texDims, effContactAO);
+    float gtao = ComputeFastContactAO(px, viewPos, viewN, gbufScale, texDims, effContactAO, jitterPx);
     float combinedAO = saturate(bakedAO) * gtao;
     float3 coloredAO = MultiBounceAO(combinedAO, saturate(albedo));
 
@@ -349,15 +362,18 @@ float4 main(PSIn i) : SV_Target {
     float cabinMask  = 1.0 - smoothstep(2.40, 3.80, abs(viewZ));
     float extWetMask = (1.0 - cabinMask) * nonFoliage;
 
-    // V22.6/V24.0 Distance-Calmed Road Grain + Dual-State Moisture Deposit (smooth 45s drying curve!)
+    // V27.2 Anti-Flicker Smooth Wet Road Evaluation (ZERO 1px roadGrain DLAA shimmer, ZERO pebbleGlint strobe!)
     float wetDeposit24  = (hasOL && ol_p8.y > 0.5) ? saturate(ol_p10.x) : 0.0;
     float rainIntensity = saturate(max(globalRain * 5.0, wetDeposit24 * 0.90));
     float roadDist      = abs(viewZ);
-    float rawLum0       = Luma(rawAlbedo);
-    float rawLumR       = Luma(g_albedoAO.Load(int3(min(px + int2(1, 0), texDims - 1), 0)).rgb);
-    float rawLumD       = Luma(g_albedoAO.Load(int3(min(px + int2(0, 1), texDims - 1), 0)).rgb);
-    float grainDistFade = 1.0 - smoothstep(22.0, 68.0, roadDist);
-    float roadGrain     = saturate(length(float2(rawLumR - rawLum0, rawLumD - rawLum0)) * 24.0) * (1.0 - smoothstep(0.42, 0.58, albedoLum)) * grainDistFade;
+    // 4-tap smooth albedo average eliminates 1px asphalt texture jitter under DLAA sub-pixel Halton sampling!
+    float rawLum0       = 0.25 * (
+        Luma(rawAlbedo) +
+        Luma(g_albedoAO.Load(int3(min(px + int2(1, 0), texDims - 1), 0)).rgb) +
+        Luma(g_albedoAO.Load(int3(min(px + int2(0, 1), texDims - 1), 0)).rgb) +
+        Luma(g_albedoAO.Load(int3(max(px - int2(1, 1), int2(0, 0)), 0)).rgb)
+    );
+    float roadGrain     = 0.0;
 
     // V25.0 Separate deep midnight from dusk/overcast rain so 19:30 dusk & 12:00 rain keep vibrant wet reflections!
     float  deepNight      = smoothstep(0.032, 0.004, ambLum);
@@ -368,7 +384,8 @@ float4 main(PSIn i) : SV_Target {
     float2 relWorldXZ     = ViewToWorld(viewPos).xz;
     float2 earthXZ_rip    = relWorldXZ + SafeCamXZ(256.0);
     float  planeDist      = abs(dot(cb0[9], float4(viewPos, 1.0)));
-    float  planarWeight   = max(1.0 - planeDist * 3.0, 0.0);
+    float  planeSlope     = lerp(3.0, 1.55, smoothstep(35.0, 140.0, roadDist) * roadUpMask);
+    float  planarWeight   = smoothstep(1.0, 0.0, saturate(planeDist * planeSlope));
     float  scsPuddle      = smoothstep(0.025, 0.32, wetness) * (1.0 - gVeg) * (1.0 - gPaint * 0.85);
     // V24.1 100% UV/G-Buffer-Locked Damp Pool Variation (ZERO world-XZ procedural puddles -> ZERO camera-orbit sliding!):
     // Relies exclusively on ETS2's native UV-mapped wetness + smooth worn asphalt G-Buffer micro-attributes!
@@ -398,16 +415,17 @@ float4 main(PSIn i) : SV_Target {
         float  wetSpecGain = lerp(1.0, lerp(1.65, 2.75, puddleMask), dampFilm) * lerp(0.58, 1.15, brightWet) * nightSpecD;
         float  waterF      = clamp(0.042 + 0.958 * pow(fresnel1, 3.6), 0.042, 0.94);
 
-        // 3. V25.0 Dual-Layer Earth-Locked Raindrops + glistening sky/puddle reflection contrasted against dark damp tarmac!
-        earthRip          = SampleEarthRainRipples(earthXZ_rip, roadDist);
-        float2 ripN       = earthRip * (0.075 * rainIntensity * roadUpMask * max(puddleMask, 0.18));
-        float  microRough = lerp(lerp(0.62, 0.84, isPorousNonAsp), 0.18, puddleMask) + roadGrain * 0.20 * (1.0 - puddleMask * 0.60);
+        // 3. V27.2 Calm Anti-Flicker Wet Reflection (removes triple-stacked ripple shimmer & pebbleGlint strobe!)
+        float  nearRipGate = 1.0 - smoothstep(10.0, 26.0, roadDist);
+        earthRip          = SampleEarthRainRipples(earthXZ_rip, roadDist) * (0.35 * nearRipGate);
+        float2 ripN       = earthRip * (0.040 * rainIntensity * roadUpMask * max(puddleMask, 0.18));
+        float  microRough = lerp(lerp(0.62, 0.84, isPorousNonAsp), 0.16, puddleMask);
         wetWorldR         = normalize(worldR + float3(ripN.x, 0.0, ripN.y));
         float  wetEnvMip  = lerp(0.85, 3.10, saturate(microRough));
         float3 wetEnvCol  = min(g_envCube.SampleLevel(s2, wetWorldR, wetEnvMip).rgb, envMax);
         float  wetEnvL    = Luma(wetEnvCol);
         wetEnvCol         = lerp(wetEnvL.xxx, wetEnvCol, 0.52);
-        float  pebbleGlint   = roadGrain * pow(fresnel1, 2.0) * (1.0 - smoothstep(35.0, 140.0, roadDist)) * gAsphalt * (1.0 - puddleMask * 0.60) * lerp(0.24, 1.15, brightWet);
+        float  pebbleGlint   = 0.0;
         float  waterReflW    = waterF * lerp(0.26 * gAsphalt, 0.72, puddleMask) * dampFilm * underCarOcc;
         float  wetGrazingDim = max(waterReflW * 0.42, min(fresnelDielectric, 0.54) * dampFilm * 0.72);
 
@@ -427,22 +445,17 @@ float4 main(PSIn i) : SV_Target {
                                puddleMask * rainIntensity * (0.72 * nightSynScale) * extWetMask * planarMask * npcShadowGate);
     reflStrength *= lerp(1.0, 0.05, foliageSpecMask);
     if (reflStrength > 0.002) {
-        // V20.0 Earth-Locked Dual-Layer Planar Ripple (replaces old camera-sliding viewPos.xy ripple!)
-        float2 ripple    = (rainIntensity > 0.005) ? earthRip : SampleEarthRainRipples(earthXZ_rip, roadDist);
-        float2 reflUV    = min(ripple * cb0[8].zw + i.uv0.xy, cb0[1].zw);
+        // V27.3 Exact Unjittered Deterministic 7-Tap Planar Reflection (locks unjittered g_planarRefl to jittered G-Buffer!)
+        float2 ripple    = (rainIntensity > 0.005) ? earthRip : float2(0.0, 0.0);
+        float2 reflUV    = min(ripple * cb0[8].zw + uvUnjit, cb0[1].zw);
         float2 planarUV  = float2(reflUV.x * cb0[8].x, saturate(cb0[8].y - reflUV.y * cb0[8].y));
 
-        // V22.6 Calm planar spread & screen-space IGN jitter smoothly with distance in BOTH daytime AND nighttime (kills far wet-road fizz!)
-        float  surfRough      = clamp(lerp(0.34, 0.12, puddleMask) + roadGrain * 0.18 * (1.0 - puddleMask * 0.60), 0.11, 0.58);
-        float  ignA           = frac(52.9829189 * frac(dot((float2)px, float2(0.06711056, 0.00583715))));
-        float  ignB           = frac(52.9829189 * frac(dot((float2)px + float2(17.3, 31.7), float2(0.06711056, 0.00583715))));
+        float  surfRough      = clamp(lerp(0.30, 0.11, puddleMask), 0.11, 0.50);
         float  distKernelCalm = 1.0 - smoothstep(28.0, 105.0, roadDist) * lerp(0.75, 0.88, deepNight);
-        float  hSpread        = surfRough * 0.0110 * max(cb0[8].x, 0.25) * distKernelCalm;
-        float  vSpread        = surfRough * 0.0340 * max(cb0[8].y, 0.25) * distKernelCalm;
-        float  jitScale       = lerp(0.22, 0.80, brightWet) * (1.0 - smoothstep(22.0, 68.0, roadDist));
-        float2 jitOff         = float2((ignA - 0.5) * hSpread * 0.85, (ignB - 0.5) * vSpread * 0.45) * jitScale;
+        float  hSpread        = surfRough * 0.0095 * max(cb0[8].x, 0.25) * distKernelCalm;
+        float  vSpread        = surfRough * 0.0280 * max(cb0[8].y, 0.25) * distKernelCalm;
         float2 uvMax          = min(float2(max(cb0[1].z * cb0[8].x, 0.01), max(cb0[8].y, 0.01)), float2(1.0, 1.0));
-        float2 uv0            = clamp(planarUV + jitOff, float2(0.0, 0.0), uvMax);
+        float2 uv0            = clamp(planarUV, float2(0.0, 0.0), uvMax);
 
         float  tapKnee   = lerp(2.20, 18.0, brightWet);
         float3 planarCol = ClampPlanarTap(g_planarRefl.SampleLevel(s1, uv0, 0).rgb, tapKnee) * 0.26;

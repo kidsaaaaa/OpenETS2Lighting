@@ -141,7 +141,7 @@ PSOut main(PSIn i) {
                          - tanY * clamp((lB - lT) * bumpGain, -0.20, 0.20);
     float3 microN    = microNraw * rsqrt(max(dot(microNraw, microNraw), 1e-8));
 
-    float ripAmt = saturate(wetness * 1.60) * rain * (1.0 - smoothstep(9.5, 34.0, dist)) * saturate(roadStr);
+    float ripAmt = saturate(wetness * 1.60) * rain * (1.0 - smoothstep(7.0, 22.0, dist)) * saturate(roadStr);
     if (ripAmt > 0.005) {
         float3 R0, R1, R2, t;
         if (ExtractRoadMV(R0, R1, R2, t)) {
@@ -155,7 +155,7 @@ PSOut main(PSIn i) {
                 float3 axisZ   = float3(R0.z, R1.z, R2.z);
                 float2 g0      = EvalRippleLayer(worldXZ, 1.50, 384.0, ol_p7.y, 1.7);
                 float2 g1      = EvalRippleLayer(worldXZ + float2(5.3, 9.1), 2.25, 576.0, ol_p7.y * 1.18 + 0.37, 13.3);
-                float2 grad    = clamp((g0 * 0.72 + g1 * 0.52) * (0.155 * ripAmt * gndMask), -0.16, 0.16);
+                float2 grad    = clamp((g0 * 0.72 + g1 * 0.52) * (0.052 * ripAmt * gndMask), -0.055, 0.055);
                 float3 rn      = microN + axisX * grad.x + axisZ * grad.y;
                 microN = rn * rsqrt(max(dot(rn, rn), 1e-8));
             }

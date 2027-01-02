@@ -8,7 +8,7 @@
 namespace ol {
 
 void LightingConfig::ResetStage2Defaults() {
-    configVersion       = 28;
+    configVersion       = 31;
     s2SunKeyBoost       = 1.65f;
     s2AmbientFill       = 0.42f;
     s2SkyIBLStrength    = 0.88f;
@@ -26,6 +26,7 @@ void LightingConfig::ResetStage2Defaults() {
     s2Tint              = 0.00f;
     s2BlackPoint        = 0.44f;
     s2FoliageNatural    = 0.75f;
+    s2FoliageVitality   = 0.75f;
     s2Shadows           = 0.00f;
     s2Highlights        = 0.00f;
     s2Whites            = 0.00f;
@@ -33,13 +34,14 @@ void LightingConfig::ResetStage2Defaults() {
     s2DynamicContrast   = 0.26f;
     s2NightExposure     = 1.02f;
     s2MirrorBalance     = 0.96f;
-    s2Clarity           = 0.42f;
-    s2ColorProfile      = 0;
+    s2Clarity           = 0.20f;
+    s2ColorProfile      = 4;
     enableStage3GI      = true;
     s3SSGIIntensity     = 0.42f;
     s3SSGIOcclusion     = 1.12f;
     s3SSGIRadius        = 22.0f;
     s3SSRIntensity      = 1.05f;
+    s3WetPuddleSSR      = 1.00f;
     s3SSRRoadGloss      = 0.06f;
     s3SkyVividness      = 0.55f;
     s3FogClear          = 0.65f;
@@ -59,6 +61,7 @@ void LightingConfig::ResetStage2Defaults() {
     s3CloudCoverage     = 0.48f;
     s3AtmoMood          = 0;
     s3DebugView         = 0;
+    s2TonemapEngine     = 0;
     s2UseTonyMcMapface  = true;
     s3UseUE5Atmo        = true;
     s3UseVBGI           = true;
@@ -229,6 +232,7 @@ bool LightingConfig::LoadFromFile(const std::wstring& path) {
             else if (k == "s2Tint") s2Tint = std::stof(v);
             else if (k == "s2BlackPoint") s2BlackPoint = std::max(0.0f, std::min(1.0f, std::stof(v)));
             else if (k == "s2FoliageNatural") s2FoliageNatural = std::stof(v);
+            else if (k == "s2FoliageVitality") s2FoliageVitality = std::max(0.0f, std::min(1.50f, std::stof(v)));
             else if (k == "s2Shadows") s2Shadows = std::max(-0.50f, std::min(0.50f, std::stof(v)));
             else if (k == "s2Highlights") s2Highlights = std::max(-0.50f, std::min(0.50f, std::stof(v)));
             else if (k == "s2Whites") s2Whites = std::max(-0.50f, std::min(0.50f, std::stof(v)));
@@ -237,12 +241,13 @@ bool LightingConfig::LoadFromFile(const std::wstring& path) {
             else if (k == "s2NightExposure") s2NightExposure = std::max(0.50f, std::min(2.00f, std::stof(v)));
             else if (k == "s2MirrorBalance") s2MirrorBalance = std::max(0.70f, std::min(1.30f, std::stof(v)));
             else if (k == "s2Clarity") s2Clarity = std::max(0.0f, std::min(1.0f, std::stof(v)));
-            else if (k == "s2ColorProfile") s2ColorProfile = std::max(0, std::min(3, std::stoi(v)));
+            else if (k == "s2ColorProfile") s2ColorProfile = std::max(0, std::min(4, std::stoi(v)));
             else if (k == "enableStage3GI") enableStage3GI = parseBool(v);
             else if (k == "s3SSGIIntensity") s3SSGIIntensity = std::stof(v);
             else if (k == "s3SSGIOcclusion") s3SSGIOcclusion = std::stof(v);
             else if (k == "s3SSGIRadius") s3SSGIRadius = std::stof(v);
             else if (k == "s3SSRIntensity") s3SSRIntensity = std::stof(v);
+            else if (k == "s3WetPuddleSSR") s3WetPuddleSSR = std::max(0.0f, std::min(1.50f, std::stof(v)));
             else if (k == "s3SSRRoadGloss") s3SSRRoadGloss = std::stof(v);
             else if (k == "s3SkyVividness") s3SkyVividness = std::stof(v);
             else if (k == "s3FogClear") s3FogClear = std::stof(v);
@@ -261,6 +266,7 @@ bool LightingConfig::LoadFromFile(const std::wstring& path) {
             else if (k == "s3CloudShadows") s3CloudShadows = std::stof(v);
             else if (k == "s3CloudCoverage") s3CloudCoverage = std::stof(v);
             else if (k == "s3AtmoMood") s3AtmoMood = std::max(0, std::min(4, std::stoi(v)));
+            else if (k == "s2TonemapEngine") s2TonemapEngine = std::max(0, std::min(3, std::stoi(v)));
             else if (k == "s2UseTonyMcMapface") s2UseTonyMcMapface = parseBool(v);
             else if (k == "s3UseUE5Atmo") s3UseUE5Atmo = parseBool(v);
             else if (k == "s3UseVBGI") s3UseVBGI = parseBool(v);
@@ -286,15 +292,19 @@ bool LightingConfig::LoadFromFile(const std::wstring& path) {
     autoExposureMax = std::max(autoExposureMin, std::min(8.0f, autoExposureMax));
     if (loadedConfigVer < 28) {
         ResetStage2Defaults();
-        configVersion = 29;
+        configVersion = 31;
         SaveToFile(path);
-        Logger::Info("Config auto-migrated from v%d -> V25.4 defaults (DLSS/TAA/PerfTier preserved).", loadedConfigVer);
-    } else if (loadedConfigVer < 29) {
-        // Non-destructive V25.4.1 migration: lift old dark default s3CabinExposure (0.94 -> 1.22) while keeping user's profile & sliders!
-        if (s3CabinExposure <= 0.98f) s3CabinExposure = 1.22f;
-        configVersion = 29;
+        Logger::Info("Config auto-migrated from v%d -> V27.0 ARRI-Style Perceptual DRT defaults (DLSS/TAA/PerfTier preserved).", loadedConfigVer);
+    } else if (loadedConfigVer < 31) {
+        // Non-destructive V27.0 migration: enable ARRI-Style Scene-Linear DRT & calm optical Clarity while preserving DLSS/custom sliders!
+        if (loadedConfigVer < 29 && s3CabinExposure <= 0.98f) s3CabinExposure = 1.22f;
+        if (loadedConfigVer < 30 && s2ColorProfile == 0) s2ColorProfile = 4;
+        if (s2Clarity >= 0.40f) s2Clarity = 0.22f;
+        s2TonemapEngine = 0;
+        s3WetPuddleSSR = (loadedConfigVer < 30) ? 1.00f : s3WetPuddleSSR;
+        configVersion = 31;
         SaveToFile(path);
-        Logger::Info("Config auto-migrated from v%d -> v29 (lifted default cabin brightness to 1.22, custom settings preserved).", loadedConfigVer);
+        Logger::Info("Config auto-migrated from v%d -> v31 (V27.0 ARRI-Style Perceptual DRT + silky 0.22 Clarity enabled, DLSS preserved).", loadedConfigVer);
     } else {
         configVersion = loadedConfigVer;
         Logger::Info("Config loaded from file (v%d).", configVersion);
@@ -354,6 +364,7 @@ bool LightingConfig::SaveToFile(const std::wstring& path) const {
     fprintf(fp, "s2Tint=%.3f\n", s2Tint);
     fprintf(fp, "s2BlackPoint=%.3f\n", s2BlackPoint);
     fprintf(fp, "s2FoliageNatural=%.3f\n", s2FoliageNatural);
+    fprintf(fp, "s2FoliageVitality=%.3f\n", s2FoliageVitality);
     fprintf(fp, "s2Shadows=%.3f\n", s2Shadows);
     fprintf(fp, "s2Highlights=%.3f\n", s2Highlights);
     fprintf(fp, "s2Whites=%.3f\n", s2Whites);
@@ -370,6 +381,7 @@ bool LightingConfig::SaveToFile(const std::wstring& path) const {
     fprintf(fp, "s3SSGIOcclusion=%.3f\n", s3SSGIOcclusion);
     fprintf(fp, "s3SSGIRadius=%.2f\n", s3SSGIRadius);
     fprintf(fp, "s3SSRIntensity=%.3f\n", s3SSRIntensity);
+    fprintf(fp, "s3WetPuddleSSR=%.3f\n", s3WetPuddleSSR);
     fprintf(fp, "s3SSRRoadGloss=%.3f\n", s3SSRRoadGloss);
     fprintf(fp, "s3SkyVividness=%.3f\n", s3SkyVividness);
     fprintf(fp, "s3FogClear=%.3f\n", s3FogClear);
@@ -388,6 +400,7 @@ bool LightingConfig::SaveToFile(const std::wstring& path) const {
     fprintf(fp, "s3CloudShadows=%.3f\n", s3CloudShadows);
     fprintf(fp, "s3CloudCoverage=%.3f\n", s3CloudCoverage);
     fprintf(fp, "s3AtmoMood=%d\n", s3AtmoMood);
+    fprintf(fp, "s2TonemapEngine=%d\n", s2TonemapEngine);
     fprintf(fp, "s2UseTonyMcMapface=%d\n", s2UseTonyMcMapface ? 1 : 0);
     fprintf(fp, "s3UseUE5Atmo=%d\n", s3UseUE5Atmo ? 1 : 0);
     fprintf(fp, "s3UseVBGI=%d\n", s3UseVBGI ? 1 : 0);

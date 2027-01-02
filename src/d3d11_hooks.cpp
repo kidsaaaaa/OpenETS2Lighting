@@ -301,6 +301,7 @@ struct alignas(16) Stage2Constants {
     float p9[4]; // V24.0: x=s2Shadows, y=s2Highlights, z=s2Whites, w=s2Vibrance
     float p10[4];// V24.0: x=liveWetDeposit(0..1), y=liveDaylight(0..1), z=s2DynamicContrast, w=p2WetGlossAA(1.0)
     float p11[4];// V25.3: x=s2Clarity(0..1), y=s2ColorProfile(0..3), z=liveRain(0..1), w=liveSunElevNorm(0..1)
+    float p12[4];// V27.4: x=dlssJitterPxX, y=dlssJitterPxY, z=dlssJitterActive(0/1), w=s2FoliageVitality(0..1.5)
 };
 ID3D11Buffer* g_stage2CB = nullptr;
 bool g_loggedPreAAInject = false;
@@ -606,7 +607,10 @@ void UpdateStage2ConstantBuffer(ID3D11DeviceContext* ctx) {
     sc.p4[1] = g_config.s3SunScatter;
     sc.p4[2] = (g_config.enableStage3GI && g_stage3GI.IsReady()) ? 1.0f : 0.0f;
     sc.p4[3] = g_config.splitScreenCompare ? g_config.splitPosition : 0.0f;
-    sc.p5[0] = g_config.s2UseTonyMcMapface ? 1.0f : 0.0f;
+    // V27.1 ol_p5.x DRT engine selector: 3.0 = GT7 ICtCp (MIT), 2.0 = ARRI REVEAL V27.1, 1.0 = Tony 3D LUT, 0.0 = Cinema AgX
+    sc.p5[0] = (g_config.s2TonemapEngine == 3) ? 3.0f :
+               ((g_config.s2TonemapEngine == 0) ? 2.0f :
+               ((g_config.s2TonemapEngine == 1) ? 1.0f : 0.0f));
     sc.p5[1] = g_config.s3UseUE5Atmo ? 1.0f : 0.0f;
     sc.p5[2] = g_config.s3UseVBGI ? 1.0f : 0.0f;
     sc.p5[3] = std::max(0.0f, std::min(1.0f, g_config.s2BlackPoint));
@@ -633,9 +637,14 @@ void UpdateStage2ConstantBuffer(ID3D11DeviceContext* ctx) {
     sc.p10[2] = std::max(0.0f, std::min(1.0f, g_config.s2DynamicContrast));
     sc.p10[3] = 1.0f;
     sc.p11[0] = std::max(0.0f, std::min(1.0f, g_config.s2Clarity));
-    sc.p11[1] = (float)std::max(0, std::min(3, g_config.s2ColorProfile));
+    sc.p11[1] = (float)std::max(0, std::min(4, g_config.s2ColorProfile));
     sc.p11[2] = s3Ready ? g_stage3GI.GetLiveRainLevel() : 0.0f;
     sc.p11[3] = s3Ready ? std::max(0.0f, std::min(1.0f, g_stage3GI.GetLiveSunElevDeg() / 60.0f)) : 0.60f;
+    const bool dlssJitNow = (!g_jrdevoDetected && ShouldApplyDlssJitter());
+    sc.p12[0] = dlssJitNow ? std::max(-0.49f, std::min(0.49f, g_dlssEngine.GetJitterX())) : 0.0f;
+    sc.p12[1] = dlssJitNow ? std::max(-0.49f, std::min(0.49f, g_dlssEngine.GetJitterY())) : 0.0f;
+    sc.p12[2] = dlssJitNow ? 1.0f : 0.0f;
+    sc.p12[3] = std::max(0.0f, std::min(1.50f, g_config.s2FoliageVitality));
 
     D3D11_MAPPED_SUBRESOURCE ms{};
     if (SUCCEEDED(ctx->Map(g_stage2CB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
@@ -1922,13 +1931,19 @@ void HandleFramePresent(IDXGISwapChain* sc, UINT Flags) {
         const bool winFocused = IsMainWindowFocused();
 
         // V24.2 Hotkey F7: One-Click All-Weather Vanilla vs Mod Benchmark Capture (6 scenarios; falls back to CurrentOnly if console off!)
+        // V27.3 Hotkey Ctrl+F7: Consecutive-Frame Flicker Capture + Heatmap + 7-Stage Module Isolation (~4s, no console!)
         static bool f7DownPrev = false;
         bool f7Down = winFocused && ((GetAsyncKeyState(VK_F7) & 0x8000) != 0);
         if (f7Down && !f7DownPrev && !g_weatherCapture.IsActive()) {
-            g_weatherCapture.RefreshConsoleConfigStatus();
-            const CaptureSuiteMode mode = g_weatherCapture.IsConsoleReady()
-                ? CaptureSuiteMode::Quick6 : CaptureSuiteMode::CurrentOnly;
-            g_weatherCapture.StartSuite(mode, g_config, g_overlay.IsVisible(), true, true, 2.0f, 0.65f);
+            const bool ctrlHeld = ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0);
+            if (ctrlHeld) {
+                g_weatherCapture.StartSuite(CaptureSuiteMode::FlickerDiag, g_config, g_overlay.IsVisible(), false, true, 0.28f, 0.45f);
+            } else {
+                g_weatherCapture.RefreshConsoleConfigStatus();
+                const CaptureSuiteMode mode = g_weatherCapture.IsConsoleReady()
+                    ? CaptureSuiteMode::Quick6 : CaptureSuiteMode::CurrentOnly;
+                g_weatherCapture.StartSuite(mode, g_config, g_overlay.IsVisible(), true, true, 2.0f, 0.65f);
+            }
         }
         f7DownPrev = f7Down;
 
@@ -2041,7 +2056,6 @@ void HandleFramePresent(IDXGISwapChain* sc, UINT Flags) {
         }
         // V22.5: Release Stage-3 frame refs FIRST so cleared telemetry/flags immediately propagate to b13!
         g_stage3GI.EndFrameReleaseRefs();
-        UpdateStage2ConstantBuffer(g_context);
         g_isTonemapTargetBound    = false;
         g_isBackbufferBound       = false;
         g_isMainGBufferJitterPass = false;
@@ -2069,6 +2083,8 @@ void HandleFramePresent(IDXGISwapChain* sc, UINT Flags) {
                                      dlssJit ? g_dlssEngine.GetJitterY() : 0.0f,
                                      dlssJit ? g_dlssEngine.GetPrevJitterX() : 0.0f,
                                      dlssJit ? g_dlssEngine.GetPrevJitterY() : 0.0f);
+        // V27.3: Update Stage-2 b13 AFTER BeginFrame so ol_p12.xy carries the EXACT current frame's Halton jitter!
+        UpdateStage2ConstantBuffer(g_context);
         g_frameNumber++;
         if (g_config.enableHardwareDXR) {
             g_dxrEngine.BeginFrame(g_frameNumber);

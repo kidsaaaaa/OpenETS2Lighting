@@ -555,8 +555,8 @@ void OverlayUI::Render(ID3D11Device* device,
     bool windowOpen = true;
     const bool jrCoopUI = m_jrdevoCoop.load();
     const char* winTitle = jrCoopUI
-        ? "OpenETS2Lighting V25.4 OKLab商业级色彩科学+隧道无缝续接  [F11/Home: 隐藏 | F7: 全天候截图 | F10: 对比]###MainWin"
-        : "OpenETS2Lighting V25.4 OKLab商业级色彩科学+隧道无缝续接  [F11/Home/Insert: 隐藏 | F7: 全天候截图 | End: 切AA | F10: 对比]###MainWin";
+        ? "OpenETS2Lighting V27.6 ARRI REVEAL + 实拍叶绿素翠绿 + 零黑树零频闪  [F11/Home: 隐藏 | F7: 全天候]###MainWin"
+        : "OpenETS2Lighting V27.6 ARRI REVEAL + 实拍叶绿素翠绿 + 零黑树零频闪  [F11/Home/Insert: 隐藏 | F7: 全天候]###MainWin";
     if (ImGui::Begin(winTitle, &windowOpen)) {
         if (jrCoopUI) {
             ImGui::TextColored(ImVec4(1.00f, 0.72f, 0.25f, 1.0f),
@@ -747,9 +747,23 @@ void OverlayUI::Render(ID3D11Device* device,
                 ImGui::Combo("Stage-3 光影性能档位", &cfg.s3PerfTier, perfTiers, 3);
                 ImGui::Separator();
 
-                ImGui::TextColored(ImVec4(0.28f, 1.00f, 0.68f, 1.0f), "【V24 四大开源 AAA 实时渲染核心 (纯 DX11 Compute Shader + 3D LUT)】");
+                ImGui::TextColored(ImVec4(0.28f, 1.00f, 0.68f, 1.0f), "【V27.2 电影级物理感知 DRT 与四大开源 AAA 实时渲染核心 (纯 DX11)】");
+                const char* drtEngines[] = {
+                    "0: ARRI REVEAL 物理感知 DRT (V27.2 推荐 - 零锁柔光暗部 / 减法色彩密度 / 丝滑高光)",
+                    "1: Tony McMapface 48^3 3D LUT (V25.5/V26 经典风格)",
+                    "2: Cinema AgX (电影柔和防过曝)",
+                    "3: GT7 感知 ICtCp 混合引擎 (SIGGRAPH 2025 MIT - 专攻金属车漆与车灯零偏色!)"
+                };
+                if (ImGui::Combo("色调映射引擎 (DRT)", &cfg.s2TonemapEngine, drtEngines, 4)) {
+                    cfg.s2UseTonyMcMapface = (cfg.s2TonemapEngine == 1);
+                }
+                if (ImGui::Button("一键验证 8 种 DRT 引擎 & 色彩风格 (同帧 2x4 拼图 + 像素差报告，约5秒)", ImVec2(-1, 28))) {
+                    weatherCap.StartSuite(CaptureSuiteMode::DrtMatrix, cfg, true, false, true, 0.35f, 0.45f);
+                }
+                if (ImGui::Button("一键逐帧频闪诊断 (连拍8帧 + 频闪热力图 + 7模块自动隔离定位，约4秒) [Ctrl+F7]", ImVec2(-1, 28))) {
+                    weatherCap.StartSuite(CaptureSuiteMode::FlickerDiag, cfg, true, false, true, 0.28f, 0.45f);
+                }
                 ImGui::Checkbox("V24 Split-Sum PBR 预滤波环境球 (5级GGX高光+辐照度+BRDF，车漆/镀铬零噪点)", &cfg.s3UsePbrIBL);
-                ImGui::Checkbox("Tony McMapface 48^3 3D LUT 实拍色调映射 (MIT, 关=电影AgX对比)", &cfg.s2UseTonyMcMapface);
                 ImGui::Checkbox("UE5 Hillaire 2020 物理大气 4-LUT + 32^3 3D 体积空气透视 (MIT)", &cfg.s3UseUE5Atmo);
                 ImGui::Checkbox("Intel XeGTAO 弯曲法线 + Therrien 2023 32位有限厚度位掩码 GI (MIT CS)", &cfg.s3UseVBGI);
                 ImGui::Separator();
@@ -771,6 +785,7 @@ void OverlayUI::Render(ID3D11Device* device,
                 ImGui::SliderFloat("远距离屏幕空间阴影 (360m 树林/建筑/桥梁)", &cfg.s3DistanceShadows, 0.00f, 1.50f, "%.2f");
                 ImGui::SliderFloat("Hi-Z 光线追踪距离 (米)", &cfg.s3SSGIRadius, 4.0f, 36.0f, "%.1f m");
                 ImGui::SliderFloat("SVGF 实时 GGX 车漆/水面反射", &cfg.s3SSRIntensity, 0.00f, 2.50f, "%.2f");
+                ImGui::SliderFloat("雨天真实积水清晰倒影与湿润反差 (Wet Puddle SSR)", &cfg.s3WetPuddleSSR, 0.00f, 1.50f, "%.2f");
                 ImGui::SliderFloat("干燥柏油路面微光泽", &cfg.s3SSRRoadGloss, 0.00f, 1.50f, "%.2f");
                 ImGui::SliderFloat("驾驶室内饰皮革雕刻与天光柔箱", &cfg.s3CabinLight, 0.00f, 2.00f, "%.2f");
                 ImGui::SliderFloat("驾驶室独立亮度 (Lighting Interior，与室外解耦)", &cfg.s3CabinExposure, 0.50f, 2.20f, "%.2f");
@@ -822,14 +837,17 @@ void OverlayUI::Render(ID3D11Device* device,
                 ImGui::SliderFloat("雨天湿路面深色吸光", &cfg.s2WetRoadDarken, 0.00f, 1.60f, "%.2f");
 
                 ImGui::Separator();
-                ImGui::TextColored(ImVec4(0.55f, 0.92f, 1.0f, 1.0f), "【V25.3 商业级 OKLab 感知色彩科学 + 局部微反差清晰度】");
+                ImGui::TextColored(ImVec4(0.55f, 0.92f, 1.0f, 1.0f), "【V27.2 四大电影/相机级色彩美学预设 + 温润光学微反差】");
                 const char* colorProfNames[] = {
-                    "0: 欧洲写实电影 (Euro Realism 默认 - 平衡写实+深翠自然林)",
-                    "1: 纯净相机直出 (Pure Neutral - 亮通透暗部/6500K零染色)",
-                    "2: 黄金胶片质感 (Golden Cinema - Kodak暖金高光+深青冷影)",
-                    "3: 北欧冷峻电影 (Nordic Cool - 凛冽钢蓝氛围+高对比红尾灯)"
+                    "0: 欧洲深邃电影 (Euro Depth - 扎实影调+深翠林)",
+                    "1: 纯净日光相机 (Pure Daylight - 哈苏HNCS 6500K敞亮通透/零染色)",
+                    "2: 柯达 2383 胶片印片 (Kodak 2383 - 暖金高光+青蓝暗部/高密度胶片感)",
+                    "3: 北欧纪实阴雨 (Nordic Leica - 徕卡/Classic Chrome冷峻青灰画报感)",
+                    "4: ARRI REVEAL 经典自然 (V27.2 推荐 - 零锁柔光暗部/丝滑轮胎层次/真实耐看)"
                 };
-                ImGui::Combo("色彩科学风格 (OKLab Profile)", &cfg.s2ColorProfile, colorProfNames, 4);
+                ImGui::Combo("色彩科学风格 (Color Profile)", &cfg.s2ColorProfile, colorProfNames, 5);
+                ImGui::SliderFloat("树木草地生机度 (Foliage Vitality，零荧光绿保护)", &cfg.s2FoliageVitality, 0.00f, 1.50f, "%.2f");
+                ImGui::TextDisabled("  0.00=克制纪实 | 0.75=实拍叶绿素翠绿(推荐) | 1.20~1.50=春夏深翠浓郁(滤除树叶灰蓝雾，全引擎生效)");
                 ImGui::SliderFloat("局部微反差清晰度 (Local Clarity，零白边)", &cfg.s2Clarity, 0.00f, 1.00f, "%.2f");
                 ImGui::SliderFloat("HDR 白昼全局曝光倍率", &cfg.s2Exposure, 0.45f, 1.80f, "%.2f");
                 ImGui::SliderFloat("独立夜间曝光倍率 (NightExp，零影响白昼)", &cfg.s2NightExposure, 0.50f, 2.00f, "%.2f");
@@ -956,7 +974,7 @@ void OverlayUI::Render(ID3D11Device* device,
             // 标签页 5: 一键全天候原版对比截图 (自动切换时间/天气 + 拼图 + 报告)
             // =====================================================================
             if (ImGui::BeginTabItem("全天候一键截图")) {
-                ImGui::TextWrapped("自动按顺序切换游戏时间与天气，分别截取【原版画质 (F10关)】与【V25.4光影 (F10开)】，自动生成左原版/右光影高清对比图、6~10场景总览拼图 (SUMMARY_CONTACT_SHEET.jpg) 以及像素亮度/帧率体检报告 (report.txt)。");
+                ImGui::TextWrapped("自动按顺序切换游戏时间与天气，分别截取【原版画质 (F10关)】与【V27.2光影 (F10开)】，自动生成左原版/右光影高清对比图、总览拼图 (SUMMARY_CONTACT_SHEET.jpg) 以及像素亮度/帧率/像素差体检报告 (report.txt)。");
                 ImGui::Separator();
 
                 ImGui::TextColored(weatherCap.IsConsoleReady() ? ImVec4(0.30f, 0.96f, 0.58f, 1.0f)
@@ -996,6 +1014,18 @@ void OverlayUI::Render(ID3D11Device* device,
                                           true, m_capSaveSingles, 0.6f, m_capSettleVanSec);
                 }
                 ImGui::TextDisabled("适合驾驶室内饰、隧道、货场、后视镜等当前角度直接拍对比图!");
+
+                if (ImGui::Button("一键验证全部 8 种 DRT 引擎 & 色彩风格 (同帧 2x4 拼图 + 像素差报告，约5秒)", ImVec2(-1, 32))) {
+                    weatherCap.StartSuite(CaptureSuiteMode::DrtMatrix, cfg, true,
+                                          false, m_capSaveSingles, 0.35f, m_capSettleVanSec);
+                }
+                ImGui::TextDisabled("无需控制台! 自动连拍: 原版 / ARRI经典 / 柯达2383 / 北欧徕卡 / 哈苏HNCS / GT7 ICtCp / Tony / AgX，并写入精确像素差 MAE!");
+
+                if (ImGui::Button("一键逐帧频闪诊断 (连拍8帧 + 频闪热力图 + 7模块自动隔离定位，约4秒) [Ctrl+F7]", ImVec2(-1, 32))) {
+                    weatherCap.StartSuite(CaptureSuiteMode::FlickerDiag, cfg, true,
+                                          false, m_capSaveSingles, 0.28f, m_capSettleVanSec);
+                }
+                ImGui::TextDisabled("停车对准频闪远处按 Ctrl+F7 即可! 自动输出: 连续4帧原图 + 3倍热点逐帧放大图 + 7级隔离热力图(直接锁定罪魁祸首模块)!");
 
                 if (!weatherCap.GetLastResultText().empty()) {
                     ImGui::Separator();

@@ -30,6 +30,24 @@ enum class CaptureSuiteMode {
     CurrentOnly = 0, // Current scene only (Mod ON vs Vanilla OFF, no console required!)
     Quick6      = 1, // 6 key weather/time scenarios (~20s)
     Full10      = 2, // 10 comprehensive weather/time scenarios (~35s)
+    DrtMatrix   = 3, // V27.2: Same-frame 8-mode DRT & Color Profile matrix verifier (~5s, no console!)
+    FlickerDiag = 4, // V27.3: Consecutive-frame flicker capture + heatmap + 7-stage module isolation (~4s, no console!)
+};
+
+struct FlickerStats {
+    float meanDelta = 0.0f;     // Global mean |F[t] - F[t-1]| (0..255)
+    float p99Delta = 0.0f;      // 99th percentile per-pixel mean temporal delta
+    float p999Delta = 0.0f;     // 99.9th percentile (thin horizon/road/wire flicker)
+    float pctGt4 = 0.0f;        // % pixels with max frame-to-frame delta > 4
+    float pctGt10 = 0.0f;       // % pixels with max frame-to-frame delta > 10 (visible flicker)
+    float pctGt20 = 0.0f;       // % pixels with max frame-to-frame delta > 20 (hard strobe)
+    float topMean = 0.0f;       // Top 30% band mean delta (sky/treetops)
+    float midMean = 0.0f;       // Mid 40% band (30%..70% Y — distant road/horizon!)
+    float botMean = 0.0f;       // Bottom 30% band (near road/cabin)
+    float midPctGt10 = 0.0f;    // % pixels in mid 30%..70% band with max delta > 10
+    uint32_t hotspotX = 0;      // Center X of hottest 16x16 flickering block
+    uint32_t hotspotY = 0;      // Center Y of hottest 16x16 flickering block
+    float maxBlockDelta = 0.0f; // Mean maxDelta of hottest 16x16 block
 };
 
 class WeatherCapture {
@@ -82,6 +100,7 @@ public:
 
     // Public helpers also used by automated RTX 4070 silicon verification tests
     static ImageStats ComputeImageStats(const CapturedImage& img);
+    static float ComputeImageMAE(const CapturedImage& a, const CapturedImage& b);
     static CapturedImage ResizeBilinearBGRA(const CapturedImage& src, uint32_t dstW, uint32_t dstH);
     static CapturedImage BuildSideBySideCompare(const CapturedImage& vanillaImg,
                                                 const CapturedImage& modImg,
@@ -101,6 +120,11 @@ private:
         int  hour = 12;
         int  minute = 0;
         int  weather = 0;      // 0=nice/clear, 1=bad/rain
+        bool overrideLook = false;
+        bool forceEnabled = true;
+        int  tonemapEngine = -1;
+        int  colorProfile  = -1;
+        int  flickerMask   = -1; // >=0 enables FlickerDiag isolation stage
     };
 
     struct ScenarioReport {
@@ -121,6 +145,11 @@ private:
         ImageStats modStats;
         ImageStats vanStats;
         bool hasVanilla = false;
+        bool hasDrtDiff = false;
+        float maeVsVanilla = 0.0f;
+        float maeVsArri = 0.0f;
+        bool hasFlicker = false;
+        FlickerStats flkStats;
     };
 
     enum class State {
@@ -136,6 +165,7 @@ private:
         ConsoleCloseUp,
         SettleMod,
         CaptureMod,
+        CaptureFlickerBurst,
         SettleVanilla,
         CaptureVanilla,
         Finalize
@@ -173,10 +203,24 @@ private:
     bool      m_consoleCurrentlyOpen = false;
     HWND      m_hwnd = nullptr;
 
-    bool  m_savedEnabled = true;
-    bool  m_savedSplit = false;
+    void ApplyScenarioLook(const Scenario& sc, LightingConfig& cfg) const;
+    void RestoreSavedConfig(LightingConfig& cfg) const;
+    void ClearFlickerBurstState();
+    void FinalizeFlickerBurst(const Scenario& sc, Stage3GI& stage3, DlssEngine& dlss, const LightingConfig& cfg, float fps);
+
+    LightingConfig m_savedCfg;
+    bool  m_isDrtMatrix = false;
+    bool  m_isFlickerDiag = false;
     bool  m_overlayWasVisible = false;
     bool  m_wantRestoreOverlay = false;
+
+    int                        m_burstFrameIdx = 0;
+    int                        m_burstTargetFrames = 8;
+    CapturedImage              m_burstFirstFrame;
+    CapturedImage              m_burstPrevFrame;
+    std::vector<CapturedImage> m_burstSavedFrames;
+    std::vector<float>         m_burstSumDelta;
+    std::vector<float>         m_burstMaxDelta;
 
     bool  m_includeVanilla = true;
     bool  m_saveSingleImages = true;
@@ -187,6 +231,11 @@ private:
     std::vector<ScenarioReport> m_reports;
     std::vector<CapturedImage>  m_sheetRows;
     CapturedImage               m_curModImg;
+    CapturedImage               m_drtVanillaRef;
+    CapturedImage               m_drtArriRef;
+    CapturedImage               m_drtPairLeftImg;
+    std::string                 m_drtPairLeftHdr;
+    bool                        m_drtHasPairLeft = false;
     ScenarioReport              m_curReport;
 
     ID3D11Texture2D* m_stagingTex = nullptr;

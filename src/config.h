@@ -20,7 +20,7 @@ enum class PresetMode : int {
 
 struct LightingConfig {
     // Master toggles
-    int  configVersion = 29; // V25.4.1 Brighter Cabin + 24h Cabin Exposure Migration Guard
+    int  configVersion = 31; // V27.0 Clean-Room ARRI-Style Scene-Linear Perceptual DRT Migration Guard
     bool enabled = true;
     bool splitScreenCompare = false;
     float splitPosition = 0.5f;
@@ -111,6 +111,7 @@ struct LightingConfig {
     float s2Tint              = 0.00f;  // White-balance tint (-0.30 green .. +0.30 magenta)
     float s2BlackPoint        = 0.44f;  // V25.1 OKLab shadow-toe black-point anchor (0.00 .. 1.00; zero night crush!)
     float s2FoliageNatural    = 0.75f;  // Lush natural European forest olive-emerald calibration (0.00 .. 1.00)
+    float s2FoliageVitality   = 0.75f;  // V27.6 Real UK chlorophyll-a/b foliage vitality (0.00..1.50; 440nm blue absorption, zero neon!)
     // V24.0/V25.1 Complete OKLab 6-Band Photographic Grading + Local Clarity + Color Profiles
     float s2Shadows           = 0.00f;  // Smooth mid-shadow lift/depth (-0.50 .. +0.50)
     float s2Highlights        = 0.00f;  // Smooth highlight shoulder roll/punch (-0.50 .. +0.50)
@@ -119,8 +120,8 @@ struct LightingConfig {
     float s2DynamicContrast   = 0.26f;  // Filmic midtone-to-highlight expansion (0.00 .. 1.00)
     float s2NightExposure     = 1.02f;  // Independent nighttime exposure multiplier (0.50 .. 2.00; preserves moody dark night fog!)
     float s2MirrorBalance     = 0.96f;  // Dedicated physical mirror brightness parity (0.70 .. 1.30)
-    float s2Clarity           = 0.42f;  // V25.0 Joint-Bilateral Linear HDR Local Micro-Contrast (0.00 .. 1.00; zero halos!)
-    int   s2ColorProfile      = 0;      // V25.0 OKLab Color Science Profile: 0=Euro Realism, 1=Pure Camera, 2=Golden Cinema
+    float s2Clarity           = 0.20f;  // V27.1 Silky Optical Linear HDR Micro-Contrast (0.00 .. 1.00; zero crunchy HDR edges!)
+    int   s2ColorProfile      = 4;      // V27.1 Studio Preset: 0=Euro Depth, 1=Pure Daylight (HNCS), 2=Kodak 2383, 3=Nordic Leica, 4=ARRI REVEAL Classic
 
     // 6. Stage-3 Pure DX11 Temporal Path Tracing (ReSTIR SSPT + SVGF + Real t10 CSM Shadows + Clean Atmosphere)
     // Runs 100% natively in Linear HDR BEFORE def.tonemap, SMAA/TAA, and HUD/UI!
@@ -129,6 +130,7 @@ struct LightingConfig {
     float s3SSGIOcclusion     = 1.12f;  // Grounded vehicle-chassis, guardrail & 3D canopy occlusion (0.00 .. 1.60)
     float s3SSGIRadius        = 22.0f;  // Max world-space Hi-Z path trace distance in meters (4.0 .. 36.0)
     float s3SSRIntensity      = 1.05f;  // Crisp vehicle & close puddle SSR (0.00 .. 2.50; unified wet chain!)
+    float s3WetPuddleSSR      = 1.00f;  // V26.0 UV-locked sharp rain-yard puddle SSR & wet porosity contrast (0.00 .. 1.50; 0=V25.5)
     float s3SSRRoadGloss      = 0.06f;  // Subtle realistic matte-satin sheen on dry asphalt
     float s3SkyVividness      = 0.55f;  // Clean photographic skybox purity (0.00 .. 1.80)
     float s3FogClear          = 0.65f;  // Density-adaptive European air (0.65x clear haze; 1.00x auto on heavy fog!)
@@ -149,8 +151,9 @@ struct LightingConfig {
     int   s3AtmoMood          = 0;      // 0=Real-Camera Auto, 1=Golden Cinema, 2=Nordic Moody, 3=Blood Moon, 4=Neon Rain Night
     int   s3DebugView         = 0;      // 0=Final, 1=SSPT GI, 2=SVGF Refl, 3=Sky AO, 4=Soft Shadows, 5=God-Rays, 6=SVGF, 7=CloudShadows, 8=XeGTAO BentNorm, 9=UE5 3D Atmo
 
-    // V19 Open-Source AAA Next-Gen Technology Switches (ALL pure DX11, default ON!)
-    bool  s2UseTonyMcMapface  = true;   // Official MIT Tony McMapface 48^3 3D LUT perceptual display transform (vs Cinema AgX)
+    // V19/V27 Open-Source AAA Next-Gen Technology Switches (ALL pure DX11, default ON!)
+    int   s2TonemapEngine     = 0;      // V27.1 DRT Engine: 0=ARRI REVEAL V27.1 (Default), 1=Tony 3D LUT, 2=Cinema AgX, 3=GT7 ICtCp (MIT)
+    bool  s2UseTonyMcMapface  = true;   // Legacy compat mirror (kept in sync with s2TonemapEngine)
     bool  s3UseUE5Atmo        = true;   // UE5 Hillaire 2020 4-LUT Physical Sky + 32^3 3D Volume Aerial Perspective
     bool  s3UseVBGI           = true;   // Intel XeGTAO Bent Normals + Therrien 2023 32-Bit Finite-Thickness Visibility Bitmask GI (CS)
     bool  s3UsePbrIBL         = true;   // V24.0 Real-Time Split-Sum PBR Prefiltered 5-Mip GGX Cubemap + Irradiance + BRDF LUT!
